@@ -6,6 +6,7 @@ use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
 use App\Models\BootcampCbtQuestion;
 use App\Models\BootcampParticipant;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -126,16 +127,18 @@ class AdminBootcampController extends Controller
     {
         $validated = $this->validateCbtPayload($request, false);
         $cbtDate = $validated['cbt_date'] ?? $validated['week_start_date'];
+        $startsAt = $this->parseDateTimeForAppTimezone($validated['starts_at'] ?? null);
+        $expiresAt = $this->parseDateTimeForAppTimezone($validated['expires_at'] ?? null);
 
-        $cbt = DB::transaction(function () use ($validated, $request, $cbtDate) {
+        $cbt = DB::transaction(function () use ($validated, $request, $cbtDate, $startsAt, $expiresAt) {
             $cbt = BootcampCbt::create([
                 'title' => trim($validated['title']),
                 'subject_track' => $validated['subject_track'],
                 'week_start_date' => $cbtDate,
                 'access_token' => BootcampCbt::generateUniqueToken(),
                 'duration_minutes' => $validated['duration_minutes'] ?? 20,
-                'starts_at' => $validated['starts_at'] ?? null,
-                'expires_at' => $validated['expires_at'] ?? null,
+                'starts_at' => $startsAt,
+                'expires_at' => $expiresAt,
                 'is_active' => $validated['is_active'] ?? true,
                 'created_by_staff_id' => $request->user()?->id,
             ]);
@@ -167,10 +170,16 @@ class AdminBootcampController extends Controller
 
         DB::transaction(function () use ($cbt, $validated) {
             $updateData = [];
-            foreach (['title', 'subject_track', 'week_start_date', 'duration_minutes', 'starts_at', 'expires_at', 'is_active'] as $field) {
+            foreach (['title', 'subject_track', 'week_start_date', 'duration_minutes', 'is_active'] as $field) {
                 if (array_key_exists($field, $validated)) {
                     $updateData[$field] = is_string($validated[$field]) ? trim($validated[$field]) : $validated[$field];
                 }
+            }
+            if (array_key_exists('starts_at', $validated)) {
+                $updateData['starts_at'] = $this->parseDateTimeForAppTimezone($validated['starts_at']);
+            }
+            if (array_key_exists('expires_at', $validated)) {
+                $updateData['expires_at'] = $this->parseDateTimeForAppTimezone($validated['expires_at']);
             }
             if (!empty($validated['cbt_date'])) {
                 $updateData['week_start_date'] = trim((string) $validated['cbt_date']);
@@ -363,6 +372,19 @@ class AdminBootcampController extends Controller
             'questions.*.correct_option' => ['required_with:questions', 'string', 'max:10'],
             'questions.*.explanation' => ['nullable', 'string'],
         ]);
+    }
+
+    /**
+     * Normalize any incoming ISO/datetime string (e.g. UTC "...Z") into the app timezone
+     * so Eloquent writes accurate wall-clock timestamps into database datetime columns.
+     */
+    private function parseDateTimeForAppTimezone(mixed $value): ?Carbon
+    {
+        if ($value === null || trim((string) $value) === '') {
+            return null;
+        }
+
+        return Carbon::parse((string) $value)->setTimezone(config('app.timezone'));
     }
 
     private function syncQuestions(BootcampCbt $cbt, array $questions): void

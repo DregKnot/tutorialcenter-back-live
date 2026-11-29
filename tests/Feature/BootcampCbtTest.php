@@ -362,3 +362,34 @@ test('supports single-day cbt_date auto-expiry and compares prior CBT across any
         ->assertJsonPath('data.record.last_week.score', 2)
         ->assertJsonPath('data.record.this_week', null);
 });
+
+test('converts UTC ISO timestamps accurately into Africa/Lagos timezone without shifting hours', function () {
+    $admin = makeStaff('admin');
+    $adminHeaders = staffHeaders($admin);
+
+    // 13:31Z == 14:31+01:00 in Africa/Lagos; 14:00Z == 15:00+01:00
+    $res = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Timezone Accuracy Test',
+        'subject_track' => 'jamb_english',
+        'cbt_date' => '2026-11-29',
+        'starts_at' => '2026-11-29T13:31:00.000Z',
+        'expires_at' => '2026-11-29T14:00:00.000Z',
+        'questions' => sampleQuestions(1),
+    ])->assertCreated();
+
+    $created = BootcampCbt::findOrFail($res->json('data.id'));
+    expect($created->getRawOriginal('starts_at'))->toBe('2026-11-29 14:31:00');
+    expect($created->getRawOriginal('expires_at'))->toBe('2026-11-29 15:00:00');
+    expect($created->starts_at?->toIso8601String())->toBe('2026-11-29T14:31:00+01:00');
+    expect($created->expires_at?->toIso8601String())->toBe('2026-11-29T15:00:00+01:00');
+
+    // Also verify +01:00 input stays 14:31 / 15:00 WAT without shifting
+    $this->withHeaders($adminHeaders)->putJson("/api/admin/bootcamp/cbts/{$created->id}", [
+        'starts_at' => '2026-11-29T14:31:00+01:00',
+        'expires_at' => '2026-11-29T15:00:00+01:00',
+    ])->assertOk();
+
+    $created->refresh();
+    expect($created->getRawOriginal('starts_at'))->toBe('2026-11-29 14:31:00');
+    expect($created->getRawOriginal('expires_at'))->toBe('2026-11-29 15:00:00');
+});
