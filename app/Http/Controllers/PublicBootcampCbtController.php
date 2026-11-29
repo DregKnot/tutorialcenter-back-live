@@ -59,6 +59,15 @@ class PublicBootcampCbtController extends Controller
 
         $existing = BootcampParticipant::where('phone_normalized', $phoneNormalized)->first();
         if ($existing) {
+            $todayAttempt = $this->findSubmittedAttemptToday($existing);
+            if ($todayAttempt) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'ALREADY_TAKEN_TODAY',
+                    'message' => 'You have already taken the exam today with this phone number and cannot take it again until next week\'s new exam. Sign in as a returning student with your 4-digit PIN to view your result.',
+                ], 409);
+            }
+
             return response()->json([
                 'success' => false,
                 'code' => 'ALREADY_REGISTERED',
@@ -84,6 +93,8 @@ class PublicBootcampCbtController extends Controller
                 'participant' => $this->formatParticipant($participant),
                 'secret_pin' => $secretPin,
                 'attempt' => null,
+                'already_taken_today' => false,
+                'today_attempt' => null,
                 'record' => $this->buildSubjectRecord($participant, $cbt),
                 'leaderboard' => $this->buildLeaderboard($cbt, $participant->id),
                 'review' => [],
@@ -110,6 +121,8 @@ class PublicBootcampCbtController extends Controller
             ->where('participant_id', $participant->id)
             ->first();
 
+        $todayAttempt = $this->findSubmittedAttemptToday($participant);
+
         $review = ($attempt && $attempt->submitted_at)
             ? $this->buildReview($cbt, $attempt)
             : [];
@@ -120,6 +133,14 @@ class PublicBootcampCbtController extends Controller
                 'cbt' => $this->formatCbtMeta($cbt),
                 'participant' => $this->formatParticipant($participant),
                 'attempt' => $attempt ? $this->formatAttempt($attempt) : null,
+                'already_taken_today' => $todayAttempt !== null,
+                'today_attempt' => $todayAttempt ? [
+                    'cbt_id' => $todayAttempt->bootcamp_cbt_id,
+                    'title' => $todayAttempt->cbt?->title,
+                    'score' => $todayAttempt->score,
+                    'total_questions' => $todayAttempt->total_questions,
+                    'submitted_at' => $todayAttempt->submitted_at?->toIso8601String(),
+                ] : null,
                 'record' => $this->buildSubjectRecord($participant, $cbt),
                 'leaderboard' => $this->buildLeaderboard($cbt, $participant->id),
                 'review' => $review,
@@ -164,7 +185,15 @@ class PublicBootcampCbtController extends Controller
             return response()->json([
                 'success' => false,
                 'code' => 'ALREADY_COMPLETED',
-                'message' => 'You have already completed this CBT. Multiple attempts are not allowed.',
+                'message' => 'You have already taken this exam and cannot retake it until next week\'s new exam.',
+            ], 409);
+        }
+
+        if ($this->findSubmittedAttemptToday($participant) !== null) {
+            return response()->json([
+                'success' => false,
+                'code' => 'ALREADY_TAKEN_TODAY',
+                'message' => 'You have already taken the exam today and cannot take another exam until next week\'s new exam.',
             ], 409);
         }
 
@@ -235,7 +264,11 @@ class PublicBootcampCbtController extends Controller
                 ->first();
 
             if ($attempt && $attempt->submitted_at !== null) {
-                return ['already_submitted' => true, 'attempt' => $attempt];
+                return ['error_code' => 'ALREADY_COMPLETED', 'attempt' => $attempt];
+            }
+
+            if ($this->findSubmittedAttemptToday($participant) !== null) {
+                return ['error_code' => 'ALREADY_TAKEN_TODAY', 'attempt' => null];
             }
 
             $questions = $cbt->questions;
@@ -282,10 +315,18 @@ class PublicBootcampCbtController extends Controller
                 ]);
             }
 
-            return ['already_submitted' => false, 'attempt' => $attempt->fresh()];
+            return ['error_code' => null, 'attempt' => $attempt->fresh()];
         });
 
-        if ($result['already_submitted']) {
+        if ($result['error_code'] === 'ALREADY_TAKEN_TODAY') {
+            return response()->json([
+                'success' => false,
+                'code' => 'ALREADY_TAKEN_TODAY',
+                'message' => 'You have already taken the exam today and cannot take another exam until next week\'s new exam.',
+            ], 409);
+        }
+
+        if ($result['error_code'] === 'ALREADY_COMPLETED') {
             return response()->json([
                 'success' => false,
                 'code' => 'ALREADY_COMPLETED',
@@ -302,11 +343,37 @@ class PublicBootcampCbtController extends Controller
                 'cbt' => $this->formatCbtMeta($cbt),
                 'participant' => $this->formatParticipant($participant),
                 'attempt' => $this->formatAttempt($attempt),
+                'already_taken_today' => true,
+                'today_attempt' => [
+                    'cbt_id' => $cbt->id,
+                    'title' => $cbt->title,
+                    'score' => $attempt->score,
+                    'total_questions' => $attempt->total_questions,
+                    'submitted_at' => $attempt->submitted_at?->toIso8601String(),
+                ],
                 'record' => $this->buildSubjectRecord($participant, $cbt),
                 'leaderboard' => $this->buildLeaderboard($cbt, $participant->id),
                 'review' => $this->buildReview($cbt, $attempt),
             ],
         ]);
+    }
+
+    /**
+     * Checks if this participant has already submitted any Bootcamp CBT today (app timezone).
+     */
+    private function findSubmittedAttemptToday(BootcampParticipant $participant): ?BootcampCbtAttempt
+    {
+        $tz = config('app.timezone', 'Africa/Lagos');
+        $todayStart = now($tz)->startOfDay();
+        $todayEnd = now($tz)->endOfDay();
+
+        return BootcampCbtAttempt::query()
+            ->with('cbt:id,title,subject_track')
+            ->where('participant_id', $participant->id)
+            ->whereNotNull('submitted_at')
+            ->whereBetween('submitted_at', [$todayStart, $todayEnd])
+            ->orderByDesc('submitted_at')
+            ->first();
     }
 
     private function authenticateParticipant(Request $request): BootcampParticipant|JsonResponse

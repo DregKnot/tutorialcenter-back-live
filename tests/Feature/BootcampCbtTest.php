@@ -393,3 +393,74 @@ test('converts UTC ISO timestamps accurately into Africa/Lagos timezone without 
     expect($created->getRawOriginal('starts_at'))->toBe('2026-11-29 14:31:00');
     expect($created->getRawOriginal('expires_at'))->toBe('2026-11-29 15:00:00');
 });
+
+test('prevents a participant phone number from taking more than one exam on the same day', function () {
+    $admin = makeStaff('admin');
+    $adminHeaders = staffHeaders($admin);
+    $today = now(config('app.timezone'))->format('Y-m-d');
+
+    $cbt1 = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Today Exam A',
+        'subject_track' => 'jamb_english',
+        'cbt_date' => $today,
+        'questions' => sampleQuestions(2),
+    ])->assertCreated();
+
+    $cbt2 = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Today Exam B',
+        'subject_track' => 'olevel_english',
+        'cbt_date' => $today,
+        'questions' => sampleQuestions(2),
+    ])->assertCreated();
+
+    $token1 = $cbt1->json('data.access_token');
+    $token2 = $cbt2->json('data.access_token');
+
+    // Register & submit Exam A today
+    $reg = $this->postJson("/api/public/bootcamp/cbt/{$token1}/register", [
+        'full_name' => 'Tolu Ade',
+        'phone' => '08022223333',
+    ])->assertCreated();
+    $pin = $reg->json('data.secret_pin');
+
+    $q1 = $this->postJson("/api/public/bootcamp/cbt/{$token1}/start", [
+        'phone' => '08022223333',
+        'pin' => $pin,
+    ])->assertOk()->json('data.questions');
+
+    $this->postJson("/api/public/bootcamp/cbt/{$token1}/submit", [
+        'phone' => '08022223333',
+        'pin' => $pin,
+        'answers' => [(string) $q1[0]['id'] => 'A'],
+    ])->assertOk()
+        ->assertJsonPath('data.already_taken_today', true);
+
+    // Re-register attempt on same day with +234 variant is flagged as ALREADY_TAKEN_TODAY
+    $this->postJson("/api/public/bootcamp/cbt/{$token2}/register", [
+        'full_name' => 'Tolu Ade',
+        'phone' => '+2348022223333',
+    ])->assertStatus(409)
+        ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+
+    // Login on Exam B today succeeds cleanly to view record/leaderboard, with already_taken_today = true
+    $this->postJson("/api/public/bootcamp/cbt/{$token2}/login", [
+        'phone' => '08022223333',
+        'pin' => $pin,
+    ])->assertOk()
+        ->assertJsonPath('data.already_taken_today', true)
+        ->assertJsonPath('data.today_attempt.title', 'Today Exam A');
+
+    // Starting or submitting Exam B on the same day is blocked
+    $this->postJson("/api/public/bootcamp/cbt/{$token2}/start", [
+        'phone' => '08022223333',
+        'pin' => $pin,
+    ])->assertStatus(409)
+        ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+
+    $this->postJson("/api/public/bootcamp/cbt/{$token2}/submit", [
+        'phone' => '08022223333',
+        'pin' => $pin,
+        'answers' => [],
+    ])->assertStatus(409)
+        ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+});
