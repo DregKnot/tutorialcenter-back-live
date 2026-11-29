@@ -52,6 +52,7 @@ class AdminBootcampController extends Controller
                     'title' => $cbt->title,
                     'subject_track' => $cbt->subject_track,
                     'subject_label' => $cbt->subject_label,
+                    'cbt_date' => optional($cbt->week_start_date)->format('Y-m-d'),
                     'week_start_date' => optional($cbt->week_start_date)->format('Y-m-d'),
                     'access_token' => $cbt->access_token,
                     'duration_minutes' => $cbt->duration_minutes,
@@ -124,12 +125,13 @@ class AdminBootcampController extends Controller
     public function store(Request $request): JsonResponse
     {
         $validated = $this->validateCbtPayload($request, false);
+        $cbtDate = $validated['cbt_date'] ?? $validated['week_start_date'];
 
-        $cbt = DB::transaction(function () use ($validated, $request) {
+        $cbt = DB::transaction(function () use ($validated, $request, $cbtDate) {
             $cbt = BootcampCbt::create([
                 'title' => trim($validated['title']),
                 'subject_track' => $validated['subject_track'],
-                'week_start_date' => $validated['week_start_date'],
+                'week_start_date' => $cbtDate,
                 'access_token' => BootcampCbt::generateUniqueToken(),
                 'duration_minutes' => $validated['duration_minutes'] ?? 20,
                 'starts_at' => $validated['starts_at'] ?? null,
@@ -169,6 +171,9 @@ class AdminBootcampController extends Controller
                 if (array_key_exists($field, $validated)) {
                     $updateData[$field] = is_string($validated[$field]) ? trim($validated[$field]) : $validated[$field];
                 }
+            }
+            if (!empty($validated['cbt_date'])) {
+                $updateData['week_start_date'] = trim((string) $validated['cbt_date']);
             }
 
             if (!empty($updateData)) {
@@ -333,13 +338,19 @@ class AdminBootcampController extends Controller
     {
         $reqRule = $isUpdate ? 'sometimes' : 'required';
 
+        $expiresRules = ['nullable', 'date'];
+        if ($request->filled('starts_at') && $request->filled('expires_at')) {
+            $expiresRules[] = 'after_or_equal:starts_at';
+        }
+
         return $request->validate([
             'title' => [$reqRule, 'string', 'max:255'],
             'subject_track' => [$reqRule, 'string', Rule::in(self::VALID_TRACKS)],
-            'week_start_date' => [$reqRule, 'date'],
+            'cbt_date' => $isUpdate ? ['nullable', 'date'] : ['required_without:week_start_date', 'nullable', 'date'],
+            'week_start_date' => $isUpdate ? ['nullable', 'date'] : ['required_without:cbt_date', 'nullable', 'date'],
             'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:180'],
             'starts_at' => ['nullable', 'date'],
-            'expires_at' => ['nullable', 'date'],
+            'expires_at' => $expiresRules,
             'is_active' => ['nullable', 'boolean'],
             'questions' => ['nullable', 'array'],
             'questions.*.id' => ['nullable', 'integer'],

@@ -303,3 +303,62 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
     ])->assertOk()
         ->assertJsonPath('data.record.last_week.score', 14);
 });
+
+test('supports single-day cbt_date auto-expiry and compares prior CBT across any day gap', function () {
+    $admin = makeStaff('admin');
+    $adminHeaders = staffHeaders($admin);
+
+    // Create a CBT on a Friday that expired 1 hour ago (single-day window ended)
+    $expiredRes = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Day 1 - Friday Maths',
+        'subject_track' => 'olevel_maths',
+        'cbt_date' => '2026-11-27',
+        'starts_at' => now()->subHours(25)->toIso8601String(),
+        'expires_at' => now()->subMinute()->toIso8601String(),
+        'questions' => sampleQuestions(2),
+    ])->assertCreated()
+        ->assertJsonPath('data.cbt_date', '2026-11-27');
+
+    $expiredToken = $expiredRes->json('data.access_token');
+    $this->getJson("/api/public/bootcamp/cbt/{$expiredToken}")
+        ->assertOk()
+        ->assertJsonPath('data.is_open', false)
+        ->assertJsonPath('data.closed_reason', 'expired');
+
+    // Create a CBT 9 days later (not a 7-day Monday boundary)
+    $nextRes = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Day 2 - Sunday Maths',
+        'subject_track' => 'olevel_maths',
+        'cbt_date' => '2026-12-06',
+        'starts_at' => now()->subMinute()->toIso8601String(),
+        'expires_at' => now()->addHours(10)->toIso8601String(),
+        'questions' => sampleQuestions(2),
+    ])->assertCreated();
+
+    $nextToken = $nextRes->json('data.access_token');
+
+    $participant = BootcampParticipant::create([
+        'phone_normalized' => '2348055551111',
+        'phone_raw' => '08055551111',
+        'full_name' => 'Amina Yusuf',
+        'pin_hash' => Hash::make('4321'),
+    ]);
+
+    BootcampCbtAttempt::create([
+        'bootcamp_cbt_id' => $expiredRes->json('data.id'),
+        'participant_id' => $participant->id,
+        'score' => 2,
+        'total_questions' => 2,
+        'time_taken_seconds' => 95,
+        'started_at' => now()->subHours(2),
+        'submitted_at' => now()->subHours(2),
+    ]);
+
+    $this->postJson("/api/public/bootcamp/cbt/{$nextToken}/login", [
+        'phone' => '08055551111',
+        'pin' => '4321',
+    ])->assertOk()
+        ->assertJsonPath('data.record.last_week.cbt_date', '2026-11-27')
+        ->assertJsonPath('data.record.last_week.score', 2)
+        ->assertJsonPath('data.record.this_week', null);
+});

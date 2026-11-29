@@ -5,7 +5,6 @@ namespace App\Http\Controllers;
 use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
 use App\Models\BootcampParticipant;
-use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -348,6 +347,7 @@ class PublicBootcampCbtController extends Controller
             'title' => $cbt->title,
             'subject_track' => $cbt->subject_track,
             'subject_label' => $cbt->subject_label,
+            'cbt_date' => optional($cbt->week_start_date)->format('Y-m-d'),
             'week_start_date' => optional($cbt->week_start_date)->format('Y-m-d'),
             'duration_minutes' => $cbt->duration_minutes,
             'questions_count' => $cbt->questions_count ?? $cbt->questions()->count(),
@@ -381,50 +381,61 @@ class PublicBootcampCbtController extends Controller
     }
 
     /**
-     * Strictly returns ONLY "This Week" and "Last Week" scores for this CBT's subject track.
+     * Returns the student's score on the current CBT ("this_week") and most recent prior CBT
+     * in the same subject track ("last_week"), regardless of which day of the week each ran.
      */
     private function buildSubjectRecord(BootcampParticipant $participant, BootcampCbt $cbt): array
     {
-        $thisWeekStart = Carbon::parse($cbt->week_start_date)->startOfDay();
-        $thisWeekEnd = $thisWeekStart->copy()->addDays(6)->endOfDay();
-        $lastWeekStart = $thisWeekStart->copy()->subDays(7)->startOfDay();
-        $lastWeekEnd = $thisWeekStart->copy()->subDay()->endOfDay();
+        $currentDate = optional($cbt->week_start_date)->format('Y-m-d');
 
         $attempts = BootcampCbtAttempt::query()
             ->with('cbt:id,title,subject_track,week_start_date')
             ->where('participant_id', $participant->id)
             ->whereNotNull('submitted_at')
-            ->whereHas('cbt', function ($q) use ($cbt, $lastWeekStart, $thisWeekEnd) {
-                $q->where('subject_track', $cbt->subject_track)
-                  ->whereBetween('week_start_date', [
-                      $lastWeekStart->toDateString(),
-                      $thisWeekEnd->toDateString(),
-                  ]);
+            ->whereHas('cbt', function ($q) use ($cbt) {
+                $q->where('subject_track', $cbt->subject_track);
             })
-            ->orderByDesc('submitted_at')
             ->get();
 
-        $thisWeekAttempt = $attempts->first(function (BootcampCbtAttempt $a) use ($thisWeekStart, $thisWeekEnd, $cbt) {
-            if ($a->bootcamp_cbt_id === $cbt->id) {
-                return true;
-            }
-            $wDate = $a->cbt?->week_start_date;
-            return $wDate && $wDate->between($thisWeekStart, $thisWeekEnd);
-        });
+        $thisAttempt = $attempts->firstWhere('bootcamp_cbt_id', $cbt->id);
 
-        $lastWeekAttempt = $attempts->first(function (BootcampCbtAttempt $a) use ($lastWeekStart, $lastWeekEnd) {
-            $wDate = $a->cbt?->week_start_date;
-            return $wDate && $wDate->between($lastWeekStart, $lastWeekEnd);
-        });
+        $previousAttempt = $attempts
+            ->filter(function (BootcampCbtAttempt $a) use ($cbt, $currentDate) {
+                if ($a->bootcamp_cbt_id === $cbt->id || !$a->cbt) {
+                    return false;
+                }
+                if (!$currentDate) {
+                    return $a->bootcamp_cbt_id < $cbt->id;
+                }
+                $attemptDate = optional($a->cbt->week_start_date)->format('Y-m-d');
+                if (!$attemptDate) {
+                    return $a->bootcamp_cbt_id < $cbt->id;
+                }
+                if ($attemptDate < $currentDate) {
+                    return true;
+                }
+                return $attemptDate === $currentDate && $a->bootcamp_cbt_id < $cbt->id;
+            })
+            ->sortByDesc(function (BootcampCbtAttempt $a) {
+                return sprintf(
+                    '%s|%012d|%012d',
+                    optional($a->cbt?->week_start_date)->format('Y-m-d') ?? '0000-00-00',
+                    $a->submitted_at?->timestamp ?? 0,
+                    $a->id
+                );
+            })
+            ->first();
 
         $formatRecord = static function (?BootcampCbtAttempt $a): ?array {
             if (!$a) {
                 return null;
             }
+            $cbtDate = optional($a->cbt?->week_start_date)->format('Y-m-d');
             return [
                 'cbt_id' => $a->bootcamp_cbt_id,
                 'title' => $a->cbt?->title,
-                'week_start_date' => optional($a->cbt?->week_start_date)->format('Y-m-d'),
+                'cbt_date' => $cbtDate,
+                'week_start_date' => $cbtDate,
                 'score' => $a->score,
                 'total_questions' => $a->total_questions,
                 'time_taken_seconds' => $a->time_taken_seconds,
@@ -435,8 +446,8 @@ class PublicBootcampCbtController extends Controller
         return [
             'subject_track' => $cbt->subject_track,
             'subject_label' => $cbt->subject_label,
-            'this_week' => $formatRecord($thisWeekAttempt),
-            'last_week' => $formatRecord($lastWeekAttempt),
+            'this_week' => $formatRecord($thisAttempt),
+            'last_week' => $formatRecord($previousAttempt),
         ];
     }
 

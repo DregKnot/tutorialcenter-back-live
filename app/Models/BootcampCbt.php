@@ -36,7 +36,7 @@ class BootcampCbt extends Model
         'is_active' => 'boolean',
     ];
 
-    protected $appends = ['subject_label'];
+    protected $appends = ['subject_label', 'cbt_date'];
 
     public static function generateUniqueToken(): string
     {
@@ -45,6 +45,11 @@ class BootcampCbt extends Model
         } while (self::where('access_token', $token)->exists());
 
         return $token;
+    }
+
+    public function getCbtDateAttribute(): ?string
+    {
+        return optional($this->week_start_date)->format('Y-m-d');
     }
 
     public function getSubjectLabelAttribute(): string
