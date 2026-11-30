@@ -725,8 +725,11 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
         Route::get('/student/{studentId}/subject/{subjectId}', [LessonProgressController::class, 'studentProgress']);
     });
 
-    // Bootcamp Management (CBTs, Questions, Participants, PIN Reset)
+    // Bootcamp Management (Subjects, CBTs, Questions, Participants, PIN Reset)
     Route::prefix('bootcamp')->group(function () {
+        Route::get('/subjects', [AdminBootcampController::class, 'subjects']);
+        Route::post('/subjects', [AdminBootcampController::class, 'storeSubject']);
+        Route::delete('/subjects/{id}', [AdminBootcampController::class, 'destroySubject']);
         Route::get('/cbts', [AdminBootcampController::class, 'index']);
         Route::post('/cbts', [AdminBootcampController::class, 'store']);
         Route::get('/cbts/{id}', [AdminBootcampController::class, 'show']);

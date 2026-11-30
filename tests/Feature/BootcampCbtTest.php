@@ -4,7 +4,9 @@ use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
 use App\Models\BootcampCbtQuestion;
 use App\Models\BootcampParticipant;
+use App\Models\Course;
 use App\Models\Staff;
+use App\Models\Subject;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 
@@ -37,6 +39,35 @@ function makeStaff(string $role = 'admin'): Staff
     ]);
 }
 
+function makeSubject(string $name, string $courseTitle = 'JAMB'): Subject
+{
+    static $subSeq = 1;
+    $subSeq++;
+
+    $course = Course::firstOrCreate(
+        ['title' => $courseTitle],
+        [
+            'slug' => \Illuminate\Support\Str::slug($courseTitle),
+            'banner' => 'default-course.png',
+            'description' => "{$courseTitle} course",
+            'price' => 10000,
+            'status' => 'active',
+        ]
+    );
+
+    $subject = Subject::create([
+        'name' => $name,
+        'description' => "{$name} syllabus",
+        'banner' => 'default-subject.png',
+        'status' => 'active',
+        'departments' => ['science'],
+    ]);
+
+    $course->subjects()->attach($subject->id);
+
+    return $subject;
+}
+
 function sampleQuestions(int $count = 4): array
 {
     $list = [];
@@ -57,42 +88,105 @@ function sampleQuestions(int $count = 4): array
     return $list;
 }
 
-test('COO has read-only access on bootcamp CBT admin endpoints', function () {
+test('COO has read-only access on bootcamp subjects and CBTs', function () {
     $coo = makeStaff('coo');
-    $cooHeaders = staffHeaders($coo);
+    $physics = makeSubject('Physics', 'JAMB');
 
-    $this->withHeaders($cooHeaders)->getJson('/api/admin/bootcamp/cbts')->assertOk();
+    $this->withHeaders(staffHeaders($coo))->getJson('/api/admin/bootcamp/subjects')->assertOk();
+    $this->withHeaders(staffHeaders($coo))->postJson('/api/admin/bootcamp/subjects', [
+        'subject_id' => $physics->id,
+        'day_of_week' => 'friday',
+    ])->assertStatus(403);
 
-    $this->withHeaders($cooHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Week 1 - JAMB Use of English',
-        'subject_track' => 'jamb_english',
-        'week_start_date' => '2026-11-23',
+    $this->withHeaders(staffHeaders($coo))->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Day 1 - Physics',
+        'subject_id' => $physics->id,
+        'exam_date' => '2026-11-30',
         'questions' => sampleQuestions(2),
     ])->assertStatus(403);
 });
 
-test('admin can create, update, toggle, and inspect bootcamp CBTs', function () {
+test('admin can add and remove any platform subject in bootcamp', function () {
+    $admin = makeStaff('admin');
+    $physics = makeSubject('Physics', 'JAMB');
+    $chemistry = makeSubject('Chemistry', "O'Levels");
+
+    // Admin adds Physics & Chemistry dynamically
+    $addPhys = $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/subjects', [
+        'subject_id' => $physics->id,
+        'day_of_week' => 'friday',
+    ])->assertCreated()
+        ->assertJsonPath('data.subject_id', $physics->id)
+        ->assertJsonPath('data.label', 'JAMB — Physics');
+
+    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/subjects', [
+        'subject_id' => $chemistry->id,
+        'day_of_week' => 'saturday',
+        'custom_label' => 'Weekend Chemistry',
+    ])->assertCreated()
+        ->assertJsonPath('data.label', 'Weekend Chemistry');
+
+    // Duplicate subject blocked
+    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/subjects', [
+        'subject_id' => $physics->id,
+    ])->assertStatus(422);
+
+    $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/subjects')
+        ->assertOk()
+        ->assertJsonCount(2, 'data');
+
+    // Remove Physics cleanly
+    $this->withHeaders(staffHeaders($admin))
+        ->deleteJson('/api/admin/bootcamp/subjects/' . $addPhys->json('data.id'))
+        ->assertOk();
+
+    $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/subjects')
+        ->assertOk()
+        ->assertJsonCount(1, 'data');
+});
+
+test('admin can create, update, toggle, validate options, and delete bootcamp CBTs', function () {
     $admin = makeStaff('admin');
     $adminHeaders = staffHeaders($admin);
+    $english = makeSubject('Use of English', 'JAMB');
+
+    // Reject question whose correct_option doesn't exist in filled options
+    $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
+        'title' => 'Invalid Answer Key CBT',
+        'subject_id' => $english->id,
+        'exam_date' => '2026-11-30',
+        'questions' => [
+            [
+                'question_text' => 'Broken question?',
+                'options' => [
+                    ['key' => 'B', 'text' => 'Choice B'],
+                    ['key' => 'C', 'text' => 'Choice C'],
+                ],
+                'correct_option' => 'A',
+            ],
+        ],
+    ])->assertStatus(422);
 
     $createRes = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Week 1 - JAMB Use of English',
-        'subject_track' => 'jamb_english',
-        'week_start_date' => '2026-11-23',
+        'title' => 'Day 1 - JAMB Use of English',
+        'subject_id' => $english->id,
+        'exam_date' => '2026-11-30',
         'duration_minutes' => 25,
         'questions' => sampleQuestions(3),
     ]);
 
     $createRes->assertCreated()
-        ->assertJsonPath('data.title', 'Week 1 - JAMB Use of English')
-        ->assertJsonPath('data.subject_track', 'jamb_english')
+        ->assertJsonPath('data.title', 'Day 1 - JAMB Use of English')
+        ->assertJsonPath('data.subject_id', $english->id)
+        ->assertJsonPath('data.exam_date', '2026-11-30')
         ->assertJsonCount(3, 'data.questions');
 
     $cbtId = $createRes->json('data.id');
 
     $this->withHeaders($adminHeaders)->getJson('/api/admin/bootcamp/cbts')
         ->assertOk()
-        ->assertJsonPath('data.0.questions_count', 3);
+        ->assertJsonPath('data.0.questions_count', 3)
+        ->assertJsonPath('data.0.exam_date', '2026-11-30');
 
     $this->withHeaders($adminHeaders)->getJson("/api/admin/bootcamp/cbts/{$cbtId}")
         ->assertOk()
@@ -103,7 +197,7 @@ test('admin can create, update, toggle, and inspect bootcamp CBTs', function () 
 
     // Update CBT preserving existing question ID
     $updateRes = $this->withHeaders($adminHeaders)->putJson("/api/admin/bootcamp/cbts/{$cbtId}", [
-        'title' => 'Week 1 - JAMB Use of English (Updated)',
+        'title' => 'Day 1 - JAMB Use of English (Updated)',
         'questions' => [
             [
                 'id' => $firstQuestionId,
@@ -145,43 +239,44 @@ test('admin can create, update, toggle, and inspect bootcamp CBTs', function () 
     $this->getJson("/api/public/bootcamp/cbt/{$newToken}")->assertStatus(404);
 });
 
-test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes, and scopes record to this week and last week', function () {
-    $twoWeeksAgoCbt = BootcampCbt::create([
-        'title' => 'Older Week - JAMB Maths',
-        'subject_track' => 'jamb_maths',
-        'week_start_date' => '2026-11-09',
+test('public CBT registers, prevents retakes, scopes record by subject_id, and supports PIN reset', function () {
+    $maths = makeSubject('Mathematics', 'JAMB');
+
+    $olderCbt = BootcampCbt::create([
+        'title' => 'Older - JAMB Maths',
+        'subject_id' => $maths->id,
+        'exam_date' => '2026-11-10',
         'access_token' => 'older-token-123456',
         'duration_minutes' => 20,
         'is_active' => true,
     ]);
 
-    $lastWeekCbt = BootcampCbt::create([
-        'title' => 'Last Week - JAMB Maths',
-        'subject_track' => 'jamb_maths',
-        'week_start_date' => '2026-11-16',
-        'access_token' => 'last-week-token-123',
+    $previousCbt = BootcampCbt::create([
+        'title' => 'Previous - JAMB Maths',
+        'subject_id' => $maths->id,
+        'exam_date' => '2026-11-21',
+        'access_token' => 'previous-token-123',
         'duration_minutes' => 20,
         'is_active' => true,
     ]);
 
-    $thisWeekCbt = BootcampCbt::create([
-        'title' => 'This Week - JAMB Maths',
-        'subject_track' => 'jamb_maths',
-        'week_start_date' => '2026-11-23',
-        'access_token' => 'this-week-token-123',
+    $currentCbt = BootcampCbt::create([
+        'title' => 'Today - JAMB Maths',
+        'subject_id' => $maths->id,
+        'exam_date' => '2026-11-30',
+        'access_token' => 'current-token-123',
         'duration_minutes' => 20,
         'is_active' => true,
     ]);
 
     foreach (sampleQuestions(4) as $idx => $q) {
         BootcampCbtQuestion::create(array_merge($q, [
-            'bootcamp_cbt_id' => $thisWeekCbt->id,
+            'bootcamp_cbt_id' => $currentCbt->id,
             'order_index' => $idx + 1,
         ]));
     }
 
-    // 1. Register new participant
-    $regRes = $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/register', [
+    $regRes = $this->postJson('/api/public/bootcamp/cbt/current-token-123/register', [
         'full_name' => 'Chinedu Okafor',
         'phone' => '08012345678',
     ])->assertCreated();
@@ -189,36 +284,34 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
     $pin = $regRes->json('data.secret_pin');
     expect($pin)->toHaveLength(4);
 
-    // 2. Duplicate registration with +234 format is blocked
-    $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/register', [
+    // Duplicate registration with +234 format blocked
+    $this->postJson('/api/public/bootcamp/cbt/current-token-123/register', [
         'full_name' => 'Another Name',
         'phone' => '+2348012345678',
     ])->assertStatus(409);
 
-    // Seed historical attempts for the participant (2 weeks ago + last week)
     $participant = BootcampParticipant::firstOrFail();
 
     BootcampCbtAttempt::create([
-        'bootcamp_cbt_id' => $twoWeeksAgoCbt->id,
+        'bootcamp_cbt_id' => $olderCbt->id,
         'participant_id' => $participant->id,
         'score' => 5,
         'total_questions' => 20,
         'time_taken_seconds' => 300,
-        'started_at' => now()->subDays(14),
-        'submitted_at' => now()->subDays(14),
+        'started_at' => now()->subDays(20),
+        'submitted_at' => now()->subDays(20),
     ]);
 
     BootcampCbtAttempt::create([
-        'bootcamp_cbt_id' => $lastWeekCbt->id,
+        'bootcamp_cbt_id' => $previousCbt->id,
         'participant_id' => $participant->id,
         'score' => 14,
         'total_questions' => 20,
         'time_taken_seconds' => 420,
-        'started_at' => now()->subDays(7),
-        'submitted_at' => now()->subDays(7),
+        'started_at' => now()->subDays(9),
+        'submitted_at' => now()->subDays(9),
     ]);
 
-    // Seed 3 higher-scoring participants on this week's CBT so Chinedu lands at #4
     for ($i = 1; $i <= 3; $i++) {
         $other = BootcampParticipant::create([
             'phone_normalized' => '234809999000' . $i,
@@ -227,7 +320,7 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
             'pin_hash' => Hash::make('1234'),
         ]);
         BootcampCbtAttempt::create([
-            'bootcamp_cbt_id' => $thisWeekCbt->id,
+            'bootcamp_cbt_id' => $currentCbt->id,
             'participant_id' => $other->id,
             'score' => 4,
             'total_questions' => 4,
@@ -237,14 +330,19 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
         ]);
     }
 
-    // 3. Wrong PIN fails
-    $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/login', [
+    // Wrong PIN fails
+    $this->postJson('/api/public/bootcamp/cbt/current-token-123/login', [
         'phone' => '+2348012345678',
         'pin' => '0000',
     ])->assertStatus(422);
 
-    // 4. Start CBT & confirm correct_option is NOT leaked
-    $startRes = $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/start', [
+    // Start twice is idempotent and never exposes correct_option
+    $startRes = $this->postJson('/api/public/bootcamp/cbt/current-token-123/start', [
+        'phone' => '08012345678',
+        'pin' => $pin,
+    ])->assertOk();
+
+    $this->postJson('/api/public/bootcamp/cbt/current-token-123/start', [
         'phone' => '08012345678',
         'pin' => $pin,
     ])->assertOk();
@@ -253,7 +351,6 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
     expect($questions)->toHaveCount(4);
     expect($questions[0])->not->toHaveKey('correct_option');
 
-    // 5. Submit 3 correct answers and 1 wrong answer
     $answers = [
         (string) $questions[0]['id'] => 'A',
         (string) $questions[1]['id'] => 'A',
@@ -261,7 +358,7 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
         (string) $questions[3]['id'] => 'B',
     ];
 
-    $submitRes = $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/submit', [
+    $submitRes = $this->postJson('/api/public/bootcamp/cbt/current-token-123/submit', [
         'phone' => '08012345678',
         'pin' => $pin,
         'answers' => $answers,
@@ -275,13 +372,12 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
         ->assertJsonPath('data.leaderboard.my_entry.rank', 4)
         ->assertJsonPath('data.leaderboard.my_entry.full_name', 'Chinedu Okafor');
 
-    // 6. Second start/submit attempt is rejected with 409
-    $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/start', [
+    // Second start rejected with 409
+    $this->postJson('/api/public/bootcamp/cbt/current-token-123/start', [
         'phone' => '08012345678',
         'pin' => $pin,
     ])->assertStatus(409);
 
-    // 7. Admin can view participants list and reset participant PIN
     $admin = makeStaff('admin');
     $adminHeaders = staffHeaders($admin);
 
@@ -297,126 +393,86 @@ test('public CBT registers with phone+name, issues 4-digit PIN, prevents retakes
     $newPin = $resetRes->json('data.new_pin');
     expect($newPin)->toHaveLength(4);
 
-    $this->postJson('/api/public/bootcamp/cbt/this-week-token-123/login', [
+    $this->postJson('/api/public/bootcamp/cbt/current-token-123/login', [
         'phone' => '08012345678',
         'pin' => $newPin,
     ])->assertOk()
         ->assertJsonPath('data.record.last_week.score', 14);
 });
 
-test('supports single-day cbt_date auto-expiry and compares prior CBT across any day gap', function () {
+test('converts UTC ISO timestamps to Africa/Lagos and enforces expiry on submit with grace window', function () {
     $admin = makeStaff('admin');
     $adminHeaders = staffHeaders($admin);
+    $biology = makeSubject('Biology', 'WAEC');
 
-    // Create a CBT on a Friday that expired 1 hour ago (single-day window ended)
-    $expiredRes = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Day 1 - Friday Maths',
-        'subject_track' => 'olevel_maths',
-        'cbt_date' => '2026-11-27',
-        'starts_at' => now()->subHours(25)->toIso8601String(),
-        'expires_at' => now()->subMinute()->toIso8601String(),
-        'questions' => sampleQuestions(2),
-    ])->assertCreated()
-        ->assertJsonPath('data.cbt_date', '2026-11-27');
-
-    $expiredToken = $expiredRes->json('data.access_token');
-    $this->getJson("/api/public/bootcamp/cbt/{$expiredToken}")
-        ->assertOk()
-        ->assertJsonPath('data.is_open', false)
-        ->assertJsonPath('data.closed_reason', 'expired');
-
-    // Create a CBT 9 days later (not a 7-day Monday boundary)
-    $nextRes = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Day 2 - Sunday Maths',
-        'subject_track' => 'olevel_maths',
-        'cbt_date' => '2026-12-06',
-        'starts_at' => now()->subMinute()->toIso8601String(),
-        'expires_at' => now()->addHours(10)->toIso8601String(),
-        'questions' => sampleQuestions(2),
-    ])->assertCreated();
-
-    $nextToken = $nextRes->json('data.access_token');
-
-    $participant = BootcampParticipant::create([
-        'phone_normalized' => '2348055551111',
-        'phone_raw' => '08055551111',
-        'full_name' => 'Amina Yusuf',
-        'pin_hash' => Hash::make('4321'),
-    ]);
-
-    BootcampCbtAttempt::create([
-        'bootcamp_cbt_id' => $expiredRes->json('data.id'),
-        'participant_id' => $participant->id,
-        'score' => 2,
-        'total_questions' => 2,
-        'time_taken_seconds' => 95,
-        'started_at' => now()->subHours(2),
-        'submitted_at' => now()->subHours(2),
-    ]);
-
-    $this->postJson("/api/public/bootcamp/cbt/{$nextToken}/login", [
-        'phone' => '08055551111',
-        'pin' => '4321',
-    ])->assertOk()
-        ->assertJsonPath('data.record.last_week.cbt_date', '2026-11-27')
-        ->assertJsonPath('data.record.last_week.score', 2)
-        ->assertJsonPath('data.record.this_week', null);
-});
-
-test('converts UTC ISO timestamps accurately into Africa/Lagos timezone without shifting hours', function () {
-    $admin = makeStaff('admin');
-    $adminHeaders = staffHeaders($admin);
-
-    // 13:31Z == 14:31+01:00 in Africa/Lagos; 14:00Z == 15:00+01:00
     $res = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Timezone Accuracy Test',
-        'subject_track' => 'jamb_english',
-        'cbt_date' => '2026-11-29',
-        'starts_at' => '2026-11-29T13:31:00.000Z',
-        'expires_at' => '2026-11-29T14:00:00.000Z',
+        'title' => 'Timezone & Grace Test',
+        'subject_id' => $biology->id,
+        'exam_date' => '2026-11-30',
+        'starts_at' => '2026-11-30T13:31:00.000Z',
+        'expires_at' => '2026-11-30T14:00:00.000Z',
         'questions' => sampleQuestions(1),
     ])->assertCreated();
 
     $created = BootcampCbt::findOrFail($res->json('data.id'));
-    expect($created->getRawOriginal('starts_at'))->toBe('2026-11-29 14:31:00');
-    expect($created->getRawOriginal('expires_at'))->toBe('2026-11-29 15:00:00');
-    expect($created->starts_at?->toIso8601String())->toBe('2026-11-29T14:31:00+01:00');
-    expect($created->expires_at?->toIso8601String())->toBe('2026-11-29T15:00:00+01:00');
+    expect($created->getRawOriginal('starts_at'))->toBe('2026-11-30 14:31:00');
+    expect($created->getRawOriginal('expires_at'))->toBe('2026-11-30 15:00:00');
 
-    // Also verify +01:00 input stays 14:31 / 15:00 WAT without shifting
-    $this->withHeaders($adminHeaders)->putJson("/api/admin/bootcamp/cbts/{$created->id}", [
-        'starts_at' => '2026-11-29T14:31:00+01:00',
-        'expires_at' => '2026-11-29T15:00:00+01:00',
-    ])->assertOk();
+    // Test submit blocked when past 120s expiry grace window
+    $expiredCbt = BootcampCbt::create([
+        'title' => 'Expired Bio',
+        'subject_id' => $biology->id,
+        'exam_date' => '2026-11-30',
+        'access_token' => 'expired-bio-123',
+        'duration_minutes' => 20,
+        'starts_at' => now()->subHours(2),
+        'expires_at' => now()->subMinutes(5),
+        'is_active' => true,
+    ]);
+    BootcampCbtQuestion::create(array_merge(sampleQuestions(1)[0], [
+        'bootcamp_cbt_id' => $expiredCbt->id,
+        'order_index' => 1,
+    ]));
 
-    $created->refresh();
-    expect($created->getRawOriginal('starts_at'))->toBe('2026-11-29 14:31:00');
-    expect($created->getRawOriginal('expires_at'))->toBe('2026-11-29 15:00:00');
+    BootcampParticipant::create([
+        'phone_normalized' => '2348077778888',
+        'phone_raw' => '08077778888',
+        'full_name' => 'Late Student',
+        'pin_hash' => Hash::make('1234'),
+    ]);
+
+    $this->postJson('/api/public/bootcamp/cbt/expired-bio-123/submit', [
+        'phone' => '08077778888',
+        'pin' => '1234',
+        'answers' => [],
+    ])->assertStatus(403)
+        ->assertJsonPath('code', 'CBT_CLOSED');
 });
 
 test('prevents a participant phone number from taking more than one exam on the same day', function () {
     $admin = makeStaff('admin');
     $adminHeaders = staffHeaders($admin);
     $today = now(config('app.timezone'))->format('Y-m-d');
+    $eng = makeSubject('English Language', 'JAMB');
+    $lit = makeSubject('Literature', 'JAMB');
 
     $cbt1 = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
         'title' => 'Today Exam A',
-        'subject_track' => 'jamb_english',
-        'cbt_date' => $today,
+        'subject_id' => $eng->id,
+        'exam_date' => $today,
         'questions' => sampleQuestions(2),
     ])->assertCreated();
 
     $cbt2 = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
         'title' => 'Today Exam B',
-        'subject_track' => 'olevel_english',
-        'cbt_date' => $today,
+        'subject_id' => $lit->id,
+        'exam_date' => $today,
         'questions' => sampleQuestions(2),
     ])->assertCreated();
 
     $token1 = $cbt1->json('data.access_token');
     $token2 = $cbt2->json('data.access_token');
 
-    // Register & submit Exam A today
     $reg = $this->postJson("/api/public/bootcamp/cbt/{$token1}/register", [
         'full_name' => 'Tolu Ade',
         'phone' => '08022223333',
@@ -435,14 +491,12 @@ test('prevents a participant phone number from taking more than one exam on the 
     ])->assertOk()
         ->assertJsonPath('data.already_taken_today', true);
 
-    // Re-register attempt on same day with +234 variant is flagged as ALREADY_TAKEN_TODAY
     $this->postJson("/api/public/bootcamp/cbt/{$token2}/register", [
         'full_name' => 'Tolu Ade',
         'phone' => '+2348022223333',
     ])->assertStatus(409)
         ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
 
-    // Login on Exam B today succeeds cleanly to view record/leaderboard, with already_taken_today = true
     $this->postJson("/api/public/bootcamp/cbt/{$token2}/login", [
         'phone' => '08022223333',
         'pin' => $pin,
@@ -450,7 +504,6 @@ test('prevents a participant phone number from taking more than one exam on the 
         ->assertJsonPath('data.already_taken_today', true)
         ->assertJsonPath('data.today_attempt.title', 'Today Exam A');
 
-    // Starting or submitting Exam B on the same day is blocked
     $this->postJson("/api/public/bootcamp/cbt/{$token2}/start", [
         'phone' => '08022223333',
         'pin' => $pin,

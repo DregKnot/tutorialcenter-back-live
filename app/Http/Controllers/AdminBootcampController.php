@@ -6,6 +6,7 @@ use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
 use App\Models\BootcampCbtQuestion;
 use App\Models\BootcampParticipant;
+use App\Models\BootcampSubject;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,65 +17,171 @@ use Illuminate\Validation\Rule;
 
 class AdminBootcampController extends Controller
 {
-    private const VALID_TRACKS = [
-        'jamb_english',
-        'olevel_english',
-        'jamb_maths',
-        'olevel_maths',
+    private const VALID_DAYS = [
+        'monday',
+        'tuesday',
+        'wednesday',
+        'thursday',
+        'friday',
+        'saturday',
+        'sunday',
     ];
 
     /**
-     * List all Bootcamp CBTs with question/attempt summary counts.
+     * List configured Bootcamp subjects in display order.
+     */
+    public function subjects(): JsonResponse
+    {
+        $items = BootcampSubject::with('subject.courses')
+            ->orderBy('display_order')
+            ->orderBy('id')
+            ->get()
+            ->map(function (BootcampSubject $item) {
+                return [
+                    'id' => $item->id,
+                    'subject_id' => $item->subject_id,
+                    'day_of_week' => $item->day_of_week,
+                    'custom_label' => $item->custom_label,
+                    'label' => $item->label,
+                    'exam_tag' => $item->exam_tag,
+                    'display_order' => $item->display_order,
+                    'subject' => $item->subject,
+                ];
+            });
+
+        return response()->json([
+            'success' => true,
+            'data' => $items,
+        ]);
+    }
+
+    /**
+     * Add a platform subject to Bootcamp.
+     */
+    public function storeSubject(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'subject_id' => [
+                'required',
+                'integer',
+                'exists:subjects,id',
+                Rule::unique('bootcamp_subjects', 'subject_id'),
+            ],
+            'day_of_week' => ['nullable', 'string', Rule::in(self::VALID_DAYS)],
+            'custom_label' => ['nullable', 'string', 'max:120'],
+        ], [
+            'subject_id.unique' => 'This subject has already been added to Bootcamp.',
+        ]);
+
+        $nextOrder = ((int) BootcampSubject::max('display_order')) + 1;
+
+        $item = BootcampSubject::create([
+            'subject_id' => (int) $validated['subject_id'],
+            'day_of_week' => !empty($validated['day_of_week']) ? strtolower(trim($validated['day_of_week'])) : null,
+            'custom_label' => isset($validated['custom_label']) && trim((string) $validated['custom_label']) !== ''
+                ? trim((string) $validated['custom_label'])
+                : null,
+            'display_order' => $nextOrder,
+        ]);
+
+        $item->load('subject.courses');
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Subject added to Bootcamp.',
+            'data' => [
+                'id' => $item->id,
+                'subject_id' => $item->subject_id,
+                'day_of_week' => $item->day_of_week,
+                'custom_label' => $item->custom_label,
+                'label' => $item->label,
+                'exam_tag' => $item->exam_tag,
+                'display_order' => $item->display_order,
+                'subject' => $item->subject,
+            ],
+        ], 201);
+    }
+
+    /**
+     * Remove a subject configuration from Bootcamp (keeps platform subjects, classes, and past CBT attempts intact).
+     */
+    public function destroySubject(int $id): JsonResponse
+    {
+        $item = BootcampSubject::findOrFail($id);
+        $item->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Subject removed from Bootcamp.',
+        ]);
+    }
+
+    /**
+     * List all Bootcamp CBTs with question/attempt summary counts (without N+1 queries).
      */
     public function index(): JsonResponse
     {
         $cbts = BootcampCbt::query()
+            ->with('subject.courses')
             ->withCount([
                 'questions',
                 'attempts as submitted_attempts_count' => function ($q) {
                     $q->whereNotNull('submitted_at');
                 },
             ])
-            ->orderByDesc('week_start_date')
+            ->orderByDesc('exam_date')
             ->orderByDesc('id')
-            ->get()
-            ->map(function (BootcampCbt $cbt) {
-                $topAttempt = BootcampCbtAttempt::query()
-                    ->with('participant:id,full_name')
-                    ->where('bootcamp_cbt_id', $cbt->id)
-                    ->whereNotNull('submitted_at')
-                    ->orderByDesc('score')
-                    ->orderBy('time_taken_seconds')
-                    ->orderBy('submitted_at')
-                    ->first();
+            ->get();
 
-                return [
-                    'id' => $cbt->id,
-                    'title' => $cbt->title,
-                    'subject_track' => $cbt->subject_track,
-                    'subject_label' => $cbt->subject_label,
-                    'cbt_date' => optional($cbt->week_start_date)->format('Y-m-d'),
-                    'week_start_date' => optional($cbt->week_start_date)->format('Y-m-d'),
-                    'access_token' => $cbt->access_token,
-                    'duration_minutes' => $cbt->duration_minutes,
-                    'starts_at' => $cbt->starts_at?->toIso8601String(),
-                    'expires_at' => $cbt->expires_at?->toIso8601String(),
-                    'is_active' => $cbt->is_active,
-                    'is_open' => $cbt->isCurrentlyOpen(),
-                    'questions_count' => $cbt->questions_count,
-                    'submitted_attempts_count' => $cbt->submitted_attempts_count,
-                    'top_scorer' => $topAttempt ? [
-                        'full_name' => $topAttempt->participant?->full_name,
-                        'score' => $topAttempt->score,
-                        'total_questions' => $topAttempt->total_questions,
-                    ] : null,
-                    'created_at' => $cbt->created_at?->toIso8601String(),
-                ];
-            });
+        $cbtIds = $cbts->pluck('id')->all();
+        $topAttemptByCbt = collect();
+        if (!empty($cbtIds)) {
+            $topAttemptByCbt = BootcampCbtAttempt::query()
+                ->with('participant:id,full_name')
+                ->whereIn('bootcamp_cbt_id', $cbtIds)
+                ->whereNotNull('submitted_at')
+                ->orderByDesc('score')
+                ->orderBy('time_taken_seconds')
+                ->orderBy('submitted_at')
+                ->orderBy('id')
+                ->get()
+                ->groupBy('bootcamp_cbt_id')
+                ->map->first();
+        }
+
+        $mapped = $cbts->map(function (BootcampCbt $cbt) use ($topAttemptByCbt) {
+            /** @var BootcampCbtAttempt|null $topAttempt */
+            $topAttempt = $topAttemptByCbt->get($cbt->id);
+            $examDate = optional($cbt->exam_date)->format('Y-m-d');
+
+            return [
+                'id' => $cbt->id,
+                'title' => $cbt->title,
+                'subject_id' => $cbt->subject_id,
+                'subject_track' => $cbt->subject_track,
+                'subject_label' => $cbt->subject_label,
+                'exam_date' => $examDate,
+                'cbt_date' => $examDate,
+                'access_token' => $cbt->access_token,
+                'duration_minutes' => $cbt->duration_minutes,
+                'starts_at' => $cbt->starts_at?->toIso8601String(),
+                'expires_at' => $cbt->expires_at?->toIso8601String(),
+                'is_active' => $cbt->is_active,
+                'is_open' => $cbt->isCurrentlyOpen(),
+                'questions_count' => $cbt->questions_count,
+                'submitted_attempts_count' => $cbt->submitted_attempts_count,
+                'top_scorer' => $topAttempt ? [
+                    'full_name' => $topAttempt->participant?->full_name,
+                    'score' => $topAttempt->score,
+                    'total_questions' => $topAttempt->total_questions,
+                ] : null,
+                'created_at' => $cbt->created_at?->toIso8601String(),
+            ];
+        });
 
         return response()->json([
             'success' => true,
-            'data' => $cbts,
+            'data' => $mapped,
         ]);
     }
 
@@ -83,7 +190,7 @@ class AdminBootcampController extends Controller
      */
     public function show(int $id): JsonResponse
     {
-        $cbt = BootcampCbt::with('questions')->findOrFail($id);
+        $cbt = BootcampCbt::with(['subject.courses', 'questions'])->findOrFail($id);
         $cbt->questions->each->makeVisible(['correct_option', 'explanation']);
 
         $attempts = BootcampCbtAttempt::query()
@@ -126,15 +233,24 @@ class AdminBootcampController extends Controller
     public function store(Request $request): JsonResponse
     {
         $validated = $this->validateCbtPayload($request, false);
-        $cbtDate = $validated['cbt_date'] ?? $validated['week_start_date'];
+        $questionError = $this->validateQuestionAnswerKeys($validated['questions'] ?? []);
+        if ($questionError) {
+            return response()->json([
+                'success' => false,
+                'message' => $questionError,
+            ], 422);
+        }
+
+        $examDate = $validated['exam_date'] ?? $validated['cbt_date'] ?? $validated['week_start_date'];
         $startsAt = $this->parseDateTimeForAppTimezone($validated['starts_at'] ?? null);
         $expiresAt = $this->parseDateTimeForAppTimezone($validated['expires_at'] ?? null);
 
-        $cbt = DB::transaction(function () use ($validated, $request, $cbtDate, $startsAt, $expiresAt) {
+        $cbt = DB::transaction(function () use ($validated, $request, $examDate, $startsAt, $expiresAt) {
             $cbt = BootcampCbt::create([
                 'title' => trim($validated['title']),
-                'subject_track' => $validated['subject_track'],
-                'week_start_date' => $cbtDate,
+                'subject_id' => $validated['subject_id'] ?? null,
+                'subject_track' => $validated['subject_track'] ?? null,
+                'exam_date' => $examDate,
                 'access_token' => BootcampCbt::generateUniqueToken(),
                 'duration_minutes' => $validated['duration_minutes'] ?? 20,
                 'starts_at' => $startsAt,
@@ -150,7 +266,7 @@ class AdminBootcampController extends Controller
             return $cbt;
         });
 
-        $cbt->load('questions');
+        $cbt->load(['subject.courses', 'questions']);
         $cbt->questions->each->makeVisible(['correct_option', 'explanation']);
 
         return response()->json([
@@ -167,10 +283,19 @@ class AdminBootcampController extends Controller
     {
         $cbt = BootcampCbt::findOrFail($id);
         $validated = $this->validateCbtPayload($request, true);
+        if (array_key_exists('questions', $validated)) {
+            $questionError = $this->validateQuestionAnswerKeys($validated['questions'] ?? []);
+            if ($questionError) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $questionError,
+                ], 422);
+            }
+        }
 
         DB::transaction(function () use ($cbt, $validated) {
             $updateData = [];
-            foreach (['title', 'subject_track', 'week_start_date', 'duration_minutes', 'is_active'] as $field) {
+            foreach (['title', 'subject_id', 'subject_track', 'duration_minutes', 'is_active'] as $field) {
                 if (array_key_exists($field, $validated)) {
                     $updateData[$field] = is_string($validated[$field]) ? trim($validated[$field]) : $validated[$field];
                 }
@@ -181,8 +306,9 @@ class AdminBootcampController extends Controller
             if (array_key_exists('expires_at', $validated)) {
                 $updateData['expires_at'] = $this->parseDateTimeForAppTimezone($validated['expires_at']);
             }
-            if (!empty($validated['cbt_date'])) {
-                $updateData['week_start_date'] = trim((string) $validated['cbt_date']);
+            $incomingDate = $validated['exam_date'] ?? $validated['cbt_date'] ?? $validated['week_start_date'] ?? null;
+            if (!empty($incomingDate)) {
+                $updateData['exam_date'] = trim((string) $incomingDate);
             }
 
             if (!empty($updateData)) {
@@ -194,7 +320,7 @@ class AdminBootcampController extends Controller
             }
         });
 
-        $cbt->refresh()->load('questions');
+        $cbt->refresh()->load(['subject.courses', 'questions']);
         $cbt->questions->each->makeVisible(['correct_option', 'explanation']);
 
         return response()->json([
@@ -215,7 +341,7 @@ class AdminBootcampController extends Controller
         return response()->json([
             'success' => true,
             'message' => $cbt->is_active ? 'CBT link activated.' : 'CBT link paused.',
-            'data' => $cbt,
+            'data' => $cbt->load('subject.courses'),
         ]);
     }
 
@@ -230,7 +356,7 @@ class AdminBootcampController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'A new unlisted CBT link has been generated.',
-            'data' => $cbt,
+            'data' => $cbt->load('subject.courses'),
         ]);
     }
 
@@ -354,9 +480,13 @@ class AdminBootcampController extends Controller
 
         return $request->validate([
             'title' => [$reqRule, 'string', 'max:255'],
-            'subject_track' => [$reqRule, 'string', Rule::in(self::VALID_TRACKS)],
-            'cbt_date' => $isUpdate ? ['nullable', 'date'] : ['required_without:week_start_date', 'nullable', 'date'],
-            'week_start_date' => $isUpdate ? ['nullable', 'date'] : ['required_without:cbt_date', 'nullable', 'date'],
+            'subject_id' => $isUpdate
+                ? ['sometimes', 'integer', 'exists:subjects,id']
+                : ['required_without:subject_track', 'nullable', 'integer', 'exists:subjects,id'],
+            'subject_track' => ['nullable', 'string', 'max:64'],
+            'exam_date' => $isUpdate ? ['nullable', 'date'] : ['required_without_all:cbt_date,week_start_date', 'nullable', 'date'],
+            'cbt_date' => ['nullable', 'date'],
+            'week_start_date' => ['nullable', 'date'],
             'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:180'],
             'starts_at' => ['nullable', 'date'],
             'expires_at' => $expiresRules,
@@ -372,6 +502,27 @@ class AdminBootcampController extends Controller
             'questions.*.correct_option' => ['required_with:questions', 'string', 'max:10'],
             'questions.*.explanation' => ['nullable', 'string'],
         ]);
+    }
+
+    /**
+     * Ensure each question's correct_option key matches one of its non-empty option keys.
+     */
+    private function validateQuestionAnswerKeys(array $questions): ?string
+    {
+        foreach (array_values($questions) as $index => $q) {
+            $optionKeys = array_map(
+                fn ($opt) => strtoupper(trim((string) ($opt['key'] ?? ''))),
+                $q['options'] ?? []
+            );
+            $correctKey = strtoupper(trim((string) ($q['correct_option'] ?? '')));
+
+            if ($correctKey === '' || !in_array($correctKey, $optionKeys, true)) {
+                $num = $index + 1;
+                return "Question #{$num}'s marked correct answer ({$correctKey}) must match one of its filled options.";
+            }
+        }
+
+        return null;
     }
 
     /**

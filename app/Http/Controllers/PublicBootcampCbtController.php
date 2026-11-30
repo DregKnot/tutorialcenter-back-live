@@ -17,7 +17,7 @@ class PublicBootcampCbtController extends Controller
      */
     public function show(string $token): JsonResponse
     {
-        $cbt = BootcampCbt::withCount('questions')->where('access_token', $token)->first();
+        $cbt = BootcampCbt::with('subject.courses')->withCount('questions')->where('access_token', $token)->first();
 
         if (!$cbt) {
             return response()->json([
@@ -38,7 +38,7 @@ class PublicBootcampCbtController extends Controller
      */
     public function register(Request $request, string $token): JsonResponse
     {
-        $cbt = BootcampCbt::withCount('questions')->where('access_token', $token)->first();
+        $cbt = BootcampCbt::with('subject.courses')->withCount('questions')->where('access_token', $token)->first();
         if (!$cbt) {
             return response()->json(['success' => false, 'message' => 'Invalid CBT link.'], 404);
         }
@@ -64,7 +64,7 @@ class PublicBootcampCbtController extends Controller
                 return response()->json([
                     'success' => false,
                     'code' => 'ALREADY_TAKEN_TODAY',
-                    'message' => 'You have already taken the exam today with this phone number and cannot take it again until next week\'s new exam. Sign in as a returning student with your 4-digit PIN to view your result.',
+                    'message' => 'You have already taken the exam today with this phone number and cannot take it again until the next scheduled exam. Sign in as a returning student with your 4-digit PIN to view your result.',
                 ], 409);
             }
 
@@ -107,7 +107,7 @@ class PublicBootcampCbtController extends Controller
      */
     public function login(Request $request, string $token): JsonResponse
     {
-        $cbt = BootcampCbt::withCount('questions')->where('access_token', $token)->first();
+        $cbt = BootcampCbt::with('subject.courses')->withCount('questions')->where('access_token', $token)->first();
         if (!$cbt) {
             return response()->json(['success' => false, 'message' => 'Invalid CBT link.'], 404);
         }
@@ -149,11 +149,11 @@ class PublicBootcampCbtController extends Controller
     }
 
     /**
-     * Start or resume an in-progress CBT attempt. Returns questions WITHOUT answers.
+     * Start or resume an in-progress CBT attempt atomically. Returns questions WITHOUT answers.
      */
     public function start(Request $request, string $token): JsonResponse
     {
-        $cbt = BootcampCbt::with('questions')->where('access_token', $token)->first();
+        $cbt = BootcampCbt::with(['subject.courses', 'questions'])->where('access_token', $token)->first();
         if (!$cbt) {
             return response()->json(['success' => false, 'message' => 'Invalid CBT link.'], 404);
         }
@@ -161,6 +161,7 @@ class PublicBootcampCbtController extends Controller
         if (!$cbt->isCurrentlyOpen()) {
             return response()->json([
                 'success' => false,
+                'code' => 'CBT_CLOSED',
                 'message' => 'This CBT is currently closed or has expired.',
             ], 403);
         }
@@ -177,43 +178,56 @@ class PublicBootcampCbtController extends Controller
             return $participant;
         }
 
-        $attempt = BootcampCbtAttempt::where('bootcamp_cbt_id', $cbt->id)
-            ->where('participant_id', $participant->id)
-            ->first();
+        $startResult = DB::transaction(function () use ($cbt, $participant) {
+            $attempt = BootcampCbtAttempt::where('bootcamp_cbt_id', $cbt->id)
+                ->where('participant_id', $participant->id)
+                ->lockForUpdate()
+                ->first();
 
-        if ($attempt && $attempt->submitted_at !== null) {
+            if ($attempt && $attempt->submitted_at !== null) {
+                return ['error_code' => 'ALREADY_COMPLETED', 'attempt' => null];
+            }
+
+            if ($this->findSubmittedAttemptToday($participant) !== null) {
+                return ['error_code' => 'ALREADY_TAKEN_TODAY', 'attempt' => null];
+            }
+
+            if (!$attempt) {
+                $attempt = BootcampCbtAttempt::create([
+                    'bootcamp_cbt_id' => $cbt->id,
+                    'participant_id' => $participant->id,
+                    'answers' => [],
+                    'score' => 0,
+                    'total_questions' => $cbt->questions->count(),
+                    'time_taken_seconds' => 0,
+                    'started_at' => now(),
+                ]);
+            }
+
+            return ['error_code' => null, 'attempt' => $attempt];
+        });
+
+        if ($startResult['error_code'] === 'ALREADY_COMPLETED') {
             return response()->json([
                 'success' => false,
                 'code' => 'ALREADY_COMPLETED',
-                'message' => 'You have already taken this exam and cannot retake it until next week\'s new exam.',
+                'message' => 'You have already taken this exam and cannot retake it until the next scheduled exam.',
             ], 409);
         }
 
-        if ($this->findSubmittedAttemptToday($participant) !== null) {
+        if ($startResult['error_code'] === 'ALREADY_TAKEN_TODAY') {
             return response()->json([
                 'success' => false,
                 'code' => 'ALREADY_TAKEN_TODAY',
-                'message' => 'You have already taken the exam today and cannot take another exam until next week\'s new exam.',
+                'message' => 'You have already taken the exam today and cannot take another exam until the next scheduled exam.',
             ], 409);
         }
 
+        /** @var BootcampCbtAttempt $attempt */
+        $attempt = $startResult['attempt'];
         $totalDurationSeconds = max(60, ((int) $cbt->duration_minutes) * 60);
-
-        if (!$attempt) {
-            $attempt = BootcampCbtAttempt::create([
-                'bootcamp_cbt_id' => $cbt->id,
-                'participant_id' => $participant->id,
-                'answers' => [],
-                'score' => 0,
-                'total_questions' => $cbt->questions->count(),
-                'time_taken_seconds' => 0,
-                'started_at' => now(),
-            ]);
-            $remainingSeconds = $totalDurationSeconds;
-        } else {
-            $elapsed = $attempt->started_at ? max(0, (int) $attempt->started_at->diffInSeconds(now())) : 0;
-            $remainingSeconds = max(0, $totalDurationSeconds - $elapsed);
-        }
+        $elapsed = $attempt->started_at ? max(0, (int) $attempt->started_at->diffInSeconds(now())) : 0;
+        $remainingSeconds = max(0, $totalDurationSeconds - $elapsed);
 
         $questionsPayload = $cbt->questions->map(function ($q, $idx) {
             return [
@@ -237,13 +251,23 @@ class PublicBootcampCbtController extends Controller
     }
 
     /**
-     * Submit CBT answers, grade strictly server-side, and return score + record + leaderboard.
+     * Submit CBT answers, enforce open/grace window + once-per-day limits, and grade strictly server-side.
      */
     public function submit(Request $request, string $token): JsonResponse
     {
-        $cbt = BootcampCbt::with('questions')->where('access_token', $token)->first();
+        $cbt = BootcampCbt::with(['subject.courses', 'questions'])->where('access_token', $token)->first();
         if (!$cbt) {
             return response()->json(['success' => false, 'message' => 'Invalid CBT link.'], 404);
+        }
+
+        // Allow up to 120s grace past expires_at so auto-submit at 00:00 succeeds cleanly,
+        // while rejecting paused links or submissions long after the window closes.
+        if (!$cbt->isCurrentlyOpen(now(), 120)) {
+            return response()->json([
+                'success' => false,
+                'code' => 'CBT_CLOSED',
+                'message' => 'Submission closed: this CBT has been paused or has already expired.',
+            ], 403);
         }
 
         $participant = $this->authenticateParticipant($request);
@@ -322,7 +346,7 @@ class PublicBootcampCbtController extends Controller
             return response()->json([
                 'success' => false,
                 'code' => 'ALREADY_TAKEN_TODAY',
-                'message' => 'You have already taken the exam today and cannot take another exam until next week\'s new exam.',
+                'message' => 'You have already taken the exam today and cannot take another exam until the next scheduled exam.',
             ], 409);
         }
 
@@ -368,7 +392,7 @@ class PublicBootcampCbtController extends Controller
         $todayEnd = now($tz)->endOfDay();
 
         return BootcampCbtAttempt::query()
-            ->with('cbt:id,title,subject_track')
+            ->with('cbt.subject.courses')
             ->where('participant_id', $participant->id)
             ->whereNotNull('submitted_at')
             ->whereBetween('submitted_at', [$todayStart, $todayEnd])
@@ -409,13 +433,16 @@ class PublicBootcampCbtController extends Controller
             $closedReason = 'expired';
         }
 
+        $examDate = optional($cbt->exam_date)->format('Y-m-d');
+
         return [
             'id' => $cbt->id,
             'title' => $cbt->title,
+            'subject_id' => $cbt->subject_id,
             'subject_track' => $cbt->subject_track,
             'subject_label' => $cbt->subject_label,
-            'cbt_date' => optional($cbt->week_start_date)->format('Y-m-d'),
-            'week_start_date' => optional($cbt->week_start_date)->format('Y-m-d'),
+            'exam_date' => $examDate,
+            'cbt_date' => $examDate,
             'duration_minutes' => $cbt->duration_minutes,
             'questions_count' => $cbt->questions_count ?? $cbt->questions()->count(),
             'starts_at' => $cbt->starts_at?->toIso8601String(),
@@ -449,18 +476,24 @@ class PublicBootcampCbtController extends Controller
 
     /**
      * Returns the student's score on the current CBT ("this_week") and most recent prior CBT
-     * in the same subject track ("last_week"), regardless of which day of the week each ran.
+     * in the same subject ("last_week"), matching by subject_id (with subject_track fallback).
      */
     private function buildSubjectRecord(BootcampParticipant $participant, BootcampCbt $cbt): array
     {
-        $currentDate = optional($cbt->week_start_date)->format('Y-m-d');
+        $currentDate = optional($cbt->exam_date)->format('Y-m-d');
 
         $attempts = BootcampCbtAttempt::query()
-            ->with('cbt:id,title,subject_track,week_start_date')
+            ->with('cbt:id,title,subject_id,subject_track,exam_date')
             ->where('participant_id', $participant->id)
             ->whereNotNull('submitted_at')
             ->whereHas('cbt', function ($q) use ($cbt) {
-                $q->where('subject_track', $cbt->subject_track);
+                if ($cbt->subject_id !== null) {
+                    $q->where('subject_id', $cbt->subject_id);
+                } elseif (!empty($cbt->subject_track)) {
+                    $q->where('subject_track', $cbt->subject_track);
+                } else {
+                    $q->where('id', $cbt->id);
+                }
             })
             ->get();
 
@@ -474,7 +507,7 @@ class PublicBootcampCbtController extends Controller
                 if (!$currentDate) {
                     return $a->bootcamp_cbt_id < $cbt->id;
                 }
-                $attemptDate = optional($a->cbt->week_start_date)->format('Y-m-d');
+                $attemptDate = optional($a->cbt->exam_date)->format('Y-m-d');
                 if (!$attemptDate) {
                     return $a->bootcamp_cbt_id < $cbt->id;
                 }
@@ -486,7 +519,7 @@ class PublicBootcampCbtController extends Controller
             ->sortByDesc(function (BootcampCbtAttempt $a) {
                 return sprintf(
                     '%s|%012d|%012d',
-                    optional($a->cbt?->week_start_date)->format('Y-m-d') ?? '0000-00-00',
+                    optional($a->cbt?->exam_date)->format('Y-m-d') ?? '0000-00-00',
                     $a->submitted_at?->timestamp ?? 0,
                     $a->id
                 );
@@ -497,12 +530,12 @@ class PublicBootcampCbtController extends Controller
             if (!$a) {
                 return null;
             }
-            $cbtDate = optional($a->cbt?->week_start_date)->format('Y-m-d');
+            $examDate = optional($a->cbt?->exam_date)->format('Y-m-d');
             return [
                 'cbt_id' => $a->bootcamp_cbt_id,
                 'title' => $a->cbt?->title,
-                'cbt_date' => $cbtDate,
-                'week_start_date' => $cbtDate,
+                'exam_date' => $examDate,
+                'cbt_date' => $examDate,
                 'score' => $a->score,
                 'total_questions' => $a->total_questions,
                 'time_taken_seconds' => $a->time_taken_seconds,
@@ -511,6 +544,7 @@ class PublicBootcampCbtController extends Controller
         };
 
         return [
+            'subject_id' => $cbt->subject_id,
             'subject_track' => $cbt->subject_track,
             'subject_label' => $cbt->subject_label,
             'this_week' => $formatRecord($thisAttempt),

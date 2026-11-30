@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 
@@ -18,8 +19,9 @@ class BootcampCbt extends Model
 
     protected $fillable = [
         'title',
+        'subject_id',
         'subject_track',
-        'week_start_date',
+        'exam_date',
         'access_token',
         'duration_minutes',
         'starts_at',
@@ -29,7 +31,8 @@ class BootcampCbt extends Model
     ];
 
     protected $casts = [
-        'week_start_date' => 'date:Y-m-d',
+        'subject_id' => 'integer',
+        'exam_date' => 'date:Y-m-d',
         'duration_minutes' => 'integer',
         'starts_at' => 'datetime',
         'expires_at' => 'datetime',
@@ -49,31 +52,48 @@ class BootcampCbt extends Model
 
     public function getCbtDateAttribute(): ?string
     {
-        return optional($this->week_start_date)->format('Y-m-d');
+        return optional($this->exam_date)->format('Y-m-d');
     }
 
     public function getSubjectLabelAttribute(): string
     {
-        return self::TRACK_LABELS[$this->subject_track] ?? ucfirst(str_replace('_', ' ', (string) $this->subject_track));
+        if ($this->subject) {
+            $courseTitle = $this->subject->courses->first()?->title;
+            return $courseTitle
+                ? "{$courseTitle} — {$this->subject->name}"
+                : (string) $this->subject->name;
+        }
+
+        if (!empty($this->subject_track)) {
+            return self::TRACK_LABELS[$this->subject_track]
+                ?? ucfirst(str_replace('_', ' ', (string) $this->subject_track));
+        }
+
+        return 'Bootcamp Subject';
     }
 
-    public function isCurrentlyOpen(): bool
+    public function isCurrentlyOpen(?Carbon $at = null, int $graceSeconds = 0): bool
     {
         if (!$this->is_active) {
             return false;
         }
 
-        $now = now();
+        $now = $at ?? now();
 
         if ($this->starts_at && $now->lt($this->starts_at)) {
             return false;
         }
 
-        if ($this->expires_at && $now->gt($this->expires_at)) {
+        if ($this->expires_at && $now->gt($this->expires_at->copy()->addSeconds($graceSeconds))) {
             return false;
         }
 
         return true;
+    }
+
+    public function subject()
+    {
+        return $this->belongsTo(Subject::class, 'subject_id')->with('courses');
     }
 
     public function questions()
