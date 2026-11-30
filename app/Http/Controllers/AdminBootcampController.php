@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
 use App\Models\BootcampCbtQuestion;
+use App\Models\BootcampClassJoin;
 use App\Models\BootcampParticipant;
 use App\Models\BootcampSubject;
 use Carbon\Carbon;
@@ -13,6 +14,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class AdminBootcampController extends Controller
@@ -28,30 +30,63 @@ class AdminBootcampController extends Controller
     ];
 
     /**
-     * List configured Bootcamp subjects in display order.
+     * List configured Bootcamp subjects in display order with today's join & rejoin metrics.
      */
-    public function subjects(): JsonResponse
+    public function subjects(Request $request): JsonResponse
     {
+        $dateYmd = $this->resolveFilterDateYmd($request->query('date'));
+
         $items = BootcampSubject::with('subject.courses')
             ->orderBy('display_order')
             ->orderBy('id')
-            ->get()
-            ->map(function (BootcampSubject $item) {
-                return [
-                    'id' => $item->id,
-                    'subject_id' => $item->subject_id,
-                    'day_of_week' => $item->day_of_week,
-                    'custom_label' => $item->custom_label,
-                    'label' => $item->label,
-                    'exam_tag' => $item->exam_tag,
-                    'display_order' => $item->display_order,
-                    'subject' => $item->subject,
-                ];
-            });
+            ->get();
+
+        // Aggregate class link joins/rejoins without N+1 queries
+        $joinStatsBySubject = collect();
+        $subjectIds = $items->pluck('id')->all();
+        if (!empty($subjectIds)) {
+            $joinStatsBySubject = BootcampClassJoin::query()
+                ->whereIn('bootcamp_subject_id', $subjectIds)
+                ->whereDate('join_date', $dateYmd)
+                ->get(['bootcamp_subject_id', 'click_count'])
+                ->groupBy('bootcamp_subject_id')
+                ->map(function ($rows) use ($dateYmd) {
+                    $unique = $rows->count();
+                    $totalClicks = (int) $rows->sum('click_count');
+                    return [
+                        'date' => $dateYmd,
+                        'unique_students' => $unique,
+                        'total_clicks' => $totalClicks,
+                        'rejoins' => max(0, $totalClicks - $unique),
+                        'rejoining_students' => $rows->filter(fn ($r) => (int) $r->click_count > 1)->count(),
+                    ];
+                });
+        }
+
+        $mapped = $items->map(function (BootcampSubject $item) use ($joinStatsBySubject, $dateYmd) {
+            return [
+                'id' => $item->id,
+                'subject_id' => $item->subject_id,
+                'day_of_week' => $item->day_of_week,
+                'custom_label' => $item->custom_label,
+                'label' => $item->label,
+                'exam_tag' => $item->exam_tag,
+                'display_order' => $item->display_order,
+                'join_token' => $item->join_token,
+                'subject' => $item->subject,
+                'join_stats' => $joinStatsBySubject->get($item->id, [
+                    'date' => $dateYmd,
+                    'unique_students' => 0,
+                    'total_clicks' => 0,
+                    'rejoins' => 0,
+                    'rejoining_students' => 0,
+                ]),
+            ];
+        });
 
         return response()->json([
             'success' => true,
-            'data' => $items,
+            'data' => $mapped,
         ]);
     }
 
@@ -74,6 +109,7 @@ class AdminBootcampController extends Controller
         ]);
 
         $nextOrder = ((int) BootcampSubject::max('display_order')) + 1;
+        $todayYmd = Carbon::now('Africa/Lagos')->toDateString();
 
         $item = BootcampSubject::create([
             'subject_id' => (int) $validated['subject_id'],
@@ -82,6 +118,7 @@ class AdminBootcampController extends Controller
                 ? trim((string) $validated['custom_label'])
                 : null,
             'display_order' => $nextOrder,
+            'join_token' => Str::random(32),
         ]);
 
         $item->load('subject.courses');
@@ -97,9 +134,93 @@ class AdminBootcampController extends Controller
                 'label' => $item->label,
                 'exam_tag' => $item->exam_tag,
                 'display_order' => $item->display_order,
+                'join_token' => $item->join_token,
                 'subject' => $item->subject,
+                'join_stats' => [
+                    'date' => $todayYmd,
+                    'unique_students' => 0,
+                    'total_clicks' => 0,
+                    'rejoins' => 0,
+                    'rejoining_students' => 0,
+                ],
             ],
         ], 201);
+    }
+
+    /**
+     * Rotate a Bootcamp subject's tracked class link token without losing join analytics.
+     */
+    public function regenerateClassToken(int $id): JsonResponse
+    {
+        $item = BootcampSubject::findOrFail($id);
+        $item->update(['join_token' => Str::random(32)]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Tracked class link regenerated.',
+            'data' => [
+                'id' => $item->id,
+                'join_token' => $item->join_token,
+            ],
+        ]);
+    }
+
+    /**
+     * View class link attendance (unique joiners vs rejoins) for a Bootcamp subject on a given date.
+     */
+    public function classJoins(Request $request, int $id): JsonResponse
+    {
+        $item = BootcampSubject::with('subject.courses')->findOrFail($id);
+        $dateYmd = $this->resolveFilterDateYmd($request->query('date'));
+
+        $rows = BootcampClassJoin::query()
+            ->with('participant:id,full_name,phone_raw')
+            ->where('bootcamp_subject_id', $item->id)
+            ->whereDate('join_date', $dateYmd)
+            ->orderByDesc('last_joined_at')
+            ->get();
+
+        $uniqueStudents = $rows->count();
+        $totalClicks = (int) $rows->sum('click_count');
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'subject' => [
+                    'id' => $item->id,
+                    'label' => $item->label,
+                    'day_of_week' => $item->day_of_week,
+                ],
+                'summary' => [
+                    'date' => $dateYmd,
+                    'unique_students' => $uniqueStudents,
+                    'total_clicks' => $totalClicks,
+                    'rejoins' => max(0, $totalClicks - $uniqueStudents),
+                    'rejoining_students' => $rows->filter(fn ($r) => (int) $r->click_count > 1)->count(),
+                ],
+                'joins' => $rows->map(function (BootcampClassJoin $row) {
+                    return [
+                        'id' => $row->id,
+                        'full_name' => $row->participant?->full_name ?: ($row->full_name ?: 'Bootcamp Guest'),
+                        'phone' => $row->participant?->phone_raw ?: ($row->phone_normalized ?: 'Anonymous browser'),
+                        'click_count' => (int) $row->click_count,
+                        'rejoin_count' => (int) $row->rejoin_count,
+                        'is_rejoin' => ((int) $row->click_count) > 1,
+                        'first_joined_at' => $row->first_joined_at?->toIso8601String(),
+                        'last_joined_at' => $row->last_joined_at?->toIso8601String(),
+                    ];
+                })->values(),
+            ],
+        ]);
+    }
+
+    private function resolveFilterDateYmd(?string $rawDate): string
+    {
+        if ($rawDate && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($rawDate))) {
+            return trim($rawDate);
+        }
+
+        return Carbon::now('Africa/Lagos')->toDateString();
     }
 
     /**

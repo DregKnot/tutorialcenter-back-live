@@ -4,6 +4,9 @@ use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
 use App\Models\BootcampCbtQuestion;
 use App\Models\BootcampParticipant;
+use App\Models\Classes;
+use App\Models\ClassSchedule;
+use App\Models\ClassSession;
 use App\Models\Course;
 use App\Models\Staff;
 use App\Models\Subject;
@@ -516,4 +519,123 @@ test('prevents a participant phone number from taking more than one exam on the 
         'answers' => [],
     ])->assertStatus(409)
         ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+});
+
+test('tracks bootcamp class link joins vs rejoins accurately across phone and visitor identities', function () {
+    $admin = makeStaff('admin');
+    $tutor = makeStaff('tutor');
+    $coo = makeStaff('coo');
+    $math = makeSubject('Physics', 'JAMB');
+
+    $cls = Classes::create([
+        'subject_id' => $math->id,
+        'title' => 'JAMB Physics Live Cohort',
+        'status' => 'active',
+    ]);
+    $cls->staffs()->attach($tutor->id, ['role' => 'lead']);
+    $sched = ClassSchedule::create([
+        'class_id' => $cls->id,
+        'day_of_week' => 'friday',
+        'start_time' => '16:00:00',
+        'end_time' => '18:00:00',
+    ]);
+    ClassSession::create([
+        'class_id' => $cls->id,
+        'class_schedule_id' => $sched->id,
+        'session_date' => now('Africa/Lagos')->toDateString(),
+        'starts_at' => '16:00:00',
+        'ends_at' => '18:00:00',
+        'class_link' => 'https://zoom.us/j/9988776655',
+        'status' => 'scheduled',
+    ]);
+
+    $subRes = $this->withHeaders(staffHeaders($admin))
+        ->postJson('/api/admin/bootcamp/subjects', [
+            'subject_id' => $math->id,
+            'day_of_week' => 'friday',
+        ])
+        ->assertCreated();
+
+    $bcSubjectId = $subRes->json('data.id');
+    $joinToken = $subRes->json('data.join_token');
+    expect($joinToken)->not->toBeEmpty();
+
+    // Public class gate exposes schedule metadata without exposing raw link before join
+    $metaRes = $this->getJson("/api/public/bootcamp/class/{$joinToken}")->assertOk();
+    expect($metaRes->json('data.class_title'))->toBe('JAMB Physics Live Cohort');
+    expect($metaRes->json('data.has_join_link'))->toBeTrue();
+    expect($metaRes->json('data.join_url'))->toBeNull();
+
+    // First join by Student 1
+    $j1 = $this->postJson("/api/public/bootcamp/class/{$joinToken}/join", [
+        'full_name' => 'Ayo Balogun',
+        'phone' => '08055551111',
+        'visitor_id' => 'browser-uuid-1',
+    ])->assertOk();
+    expect($j1->json('data.join_url'))->toBe('https://zoom.us/j/9988776655');
+    expect($j1->json('data.is_rejoin'))->toBeFalse();
+    expect($j1->json('data.click_count'))->toBe(1);
+    expect($j1->json('data.join_stats.unique_students'))->toBe(1);
+    expect($j1->json('data.join_stats.rejoins'))->toBe(0);
+
+    // Network drops -> Student 1 rejoins twice (even using international phone format & new browser)
+    $this->postJson("/api/public/bootcamp/class/{$joinToken}/join", [
+        'phone' => '+234 805 555 1111',
+        'visitor_id' => 'browser-uuid-other',
+    ])->assertOk()
+        ->assertJsonPath('data.is_rejoin', true)
+        ->assertJsonPath('data.rejoin_count', 1)
+        ->assertJsonPath('data.join_stats.unique_students', 1)
+        ->assertJsonPath('data.join_stats.total_clicks', 2)
+        ->assertJsonPath('data.join_stats.rejoins', 1);
+
+    $this->postJson("/api/public/bootcamp/class/{$joinToken}/join", [
+        'phone' => '08055551111',
+    ])->assertOk()
+        ->assertJsonPath('data.is_rejoin', true)
+        ->assertJsonPath('data.click_count', 3)
+        ->assertJsonPath('data.rejoin_count', 2)
+        ->assertJsonPath('data.join_stats.unique_students', 1)
+        ->assertJsonPath('data.join_stats.rejoins', 2);
+
+    // Second student clicks anonymously first, then joins with phone on same browser -> merged as rejoin
+    $this->postJson("/api/public/bootcamp/class/{$joinToken}/join", [
+        'visitor_id' => 'browser-uuid-2',
+    ])->assertOk()
+        ->assertJsonPath('data.is_rejoin', false)
+        ->assertJsonPath('data.join_stats.unique_students', 2);
+
+    $this->postJson("/api/public/bootcamp/class/{$joinToken}/join", [
+        'full_name' => 'Zainab Lawal',
+        'phone' => '08066662222',
+        'visitor_id' => 'browser-uuid-2',
+    ])->assertOk()
+        ->assertJsonPath('data.is_rejoin', true)
+        ->assertJsonPath('data.join_stats.unique_students', 2)
+        ->assertJsonPath('data.join_stats.total_clicks', 5)
+        ->assertJsonPath('data.join_stats.rejoins', 3)
+        ->assertJsonPath('data.join_stats.rejoining_students', 2);
+
+    // COO can inspect joins read-only, but cannot regenerate the class token
+    app('auth')->forgetGuards();
+    $this->withHeaders(staffHeaders($coo))
+        ->getJson("/api/admin/bootcamp/subjects/{$bcSubjectId}/joins")
+        ->assertOk()
+        ->assertJsonPath('data.summary.unique_students', 2)
+        ->assertJsonPath('data.summary.rejoins', 3)
+        ->assertJsonPath('data.summary.total_clicks', 5);
+
+    $this->withHeaders(staffHeaders($coo))
+        ->postJson("/api/admin/bootcamp/subjects/{$bcSubjectId}/regenerate-token")
+        ->assertForbidden();
+
+    // Admin can regenerate tracked class token, invalidating the old token
+    app('auth')->forgetGuards();
+    $regen = $this->withHeaders(staffHeaders($admin))
+        ->postJson("/api/admin/bootcamp/subjects/{$bcSubjectId}/regenerate-token")
+        ->assertOk();
+    expect($regen->json('data.join_token'))->not->toBe($joinToken);
+
+    $this->getJson("/api/public/bootcamp/class/{$joinToken}")->assertNotFound();
+    $this->getJson('/api/public/bootcamp/class/' . $regen->json('data.join_token'))->assertOk();
 });

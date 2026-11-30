@@ -13,6 +13,7 @@ class BootcampSubject extends Model
         'day_of_week',
         'custom_label',
         'display_order',
+        'join_token',
     ];
 
     protected $casts = [
@@ -28,6 +29,11 @@ class BootcampSubject extends Model
     public function subject()
     {
         return $this->belongsTo(Subject::class, 'subject_id')->with('courses');
+    }
+
+    public function joins()
+    {
+        return $this->hasMany(BootcampClassJoin::class, 'bootcamp_subject_id');
     }
 
     public function getLabelAttribute(): string
