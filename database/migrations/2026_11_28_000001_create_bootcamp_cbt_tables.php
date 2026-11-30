@@ -123,11 +123,7 @@ return new class extends Migration
             ->join('subjects', 'subjects.id', '=', 'classes.subject_id')
             ->whereNull('class_schedules.deleted_at')
             ->whereNull('classes.deleted_at')
-            ->whereNotIn('classes.status', ['inactive', 'cancelled'])
-            ->where(function ($q) {
-                $q->whereRaw('LOWER(subjects.name) LIKE ?', ['%english%'])
-                    ->orWhereRaw('LOWER(subjects.name) LIKE ?', ['%math%']);
-            });
+            ->where('classes.status', 'active');
 
         if (Schema::hasColumn('classes', 'is_private')) {
             $query->where(function ($q) {
@@ -138,16 +134,90 @@ return new class extends Migration
             $query->whereNull('classes.private_student_id');
         }
 
-        $schedules = $query
-            ->select('class_schedules.id as schedule_id')
+        $candidates = $query
+            ->select(
+                'class_schedules.id as schedule_id',
+                'classes.subject_id as subject_id',
+                'classes.title as class_title',
+                'subjects.name as subject_name'
+            )
             ->orderBy('class_schedules.id')
-            ->limit(6)
             ->get();
 
+        if ($candidates->isEmpty()) {
+            return;
+        }
+
+        $courseLinks = collect();
+        if (Schema::hasTable('course_subject') && Schema::hasTable('courses')) {
+            $courseLinks = DB::table('course_subject')
+                ->join('courses', 'courses.id', '=', 'course_subject.course_id')
+                ->select('course_subject.subject_id', 'courses.title as course_title')
+                ->get()
+                ->groupBy('subject_id');
+        }
+
+        // Strict target filter: pick at most 1 schedule each for JAMB English, O'Level English,
+        // JAMB Mathematics, and O'Level Mathematics (explicitly excluding Further Maths, Literature, & GCE-only).
+        $pickedIds = [];
+        $trackDefs = [
+            ['type' => 'english', 'track' => 'jamb'],
+            ['type' => 'english', 'track' => 'olevel'],
+            ['type' => 'math', 'track' => 'jamb'],
+            ['type' => 'math', 'track' => 'olevel'],
+        ];
+
+        foreach ($trackDefs as $target) {
+            $match = $candidates->first(function ($row) use ($target, $courseLinks, $pickedIds) {
+                if (in_array($row->schedule_id, $pickedIds, true)) {
+                    return false;
+                }
+
+                $sub = strtolower(trim((string) $row->subject_name));
+                $title = strtolower(trim((string) $row->class_title));
+                $courses = strtolower(
+                    collect($courseLinks->get($row->subject_id, []))->pluck('course_title')->implode(' ')
+                );
+                $scopeText = "{$title} {$courses}";
+
+                if ($target['type'] === 'english') {
+                    $subMatch = str_contains($sub, 'english') && !str_contains($sub, 'literature');
+                } else {
+                    $hasMath = str_contains($sub, 'math') || preg_match('/\bmaths?\b/', $sub);
+                    $isExcludedMath = str_contains($sub, 'further')
+                        || str_contains($sub, 'furher')
+                        || str_contains($sub, 'additional');
+                    $subMatch = $hasMath && !$isExcludedMath;
+                }
+
+                if (!$subMatch) {
+                    return false;
+                }
+
+                if ($target['track'] === 'jamb') {
+                    return str_contains($scopeText, 'jamb') || str_contains($scopeText, 'utme');
+                }
+
+                // O'Level excludes GCE-only classes whose title lacks o-level / waec / neco
+                if (str_contains($title, 'gce') && !str_contains($title, 'o-level') && !str_contains($title, 'olevel') && !str_contains($title, 'waec')) {
+                    return false;
+                }
+
+                return str_contains($scopeText, 'o-level')
+                    || str_contains($scopeText, 'olevel')
+                    || str_contains($scopeText, 'waec')
+                    || str_contains($scopeText, 'neco');
+            });
+
+            if ($match) {
+                $pickedIds[] = $match->schedule_id;
+            }
+        }
+
         $order = 1;
-        foreach ($schedules as $row) {
+        foreach ($pickedIds as $scheduleId) {
             DB::table('bootcamp_schedules')->insertOrIgnore([
-                'class_schedule_id' => $row->schedule_id,
+                'class_schedule_id' => $scheduleId,
                 'display_order' => $order++,
                 'join_token' => Str::random(32),
                 'created_at' => now(),

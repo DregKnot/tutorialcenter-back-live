@@ -31,7 +31,7 @@ class PublicBootcampClassController extends Controller
             ], 404);
         }
 
-        $classInfo = $this->resolveMirroredSchedule($bootcampSchedule);
+        $classInfo = BootcampSchedule::extractScheduleMeta($bootcampSchedule->classSchedule);
         $todayLagos = Carbon::now('Africa/Lagos')->toDateString();
 
         return response()->json([
@@ -43,7 +43,7 @@ class PublicBootcampClassController extends Controller
                 'subject_label' => $classInfo['label'],
                 'exam_tag' => $classInfo['exam_tag'],
                 'day_of_week' => $classInfo['day_of_week'],
-                'class_title' => $classInfo['title'],
+                'class_title' => $classInfo['class_title'],
                 'tutor_name' => $classInfo['tutor_name'],
                 'schedule_text' => $classInfo['schedule_text'],
                 'has_join_link' => !empty($classInfo['join_link']),
@@ -77,7 +77,7 @@ class PublicBootcampClassController extends Controller
             'visitor_id' => ['nullable', 'string', 'max:64'],
         ]);
 
-        $classInfo = $this->resolveMirroredSchedule($bootcampSchedule);
+        $classInfo = BootcampSchedule::extractScheduleMeta($bootcampSchedule->classSchedule);
         if (empty($classInfo['join_link'])) {
             return response()->json([
                 'success' => false,
@@ -224,70 +224,6 @@ class PublicBootcampClassController extends Controller
             'total_clicks' => $totalClicks,
             'rejoins' => $rejoins,
             'rejoining_students' => $rejoiningStudents,
-        ];
-    }
-
-    private function resolveMirroredSchedule(BootcampSchedule $bootcampSchedule): array
-    {
-        $sched = $bootcampSchedule->classSchedule;
-        $cls = $sched->class;
-        $subject = $cls->subject;
-        $courseTitle = $subject?->courses?->first()?->title;
-        $label = $courseTitle && $subject
-            ? "{$courseTitle} — {$subject->name}"
-            : ($subject?->name ?: ($cls->title ?: 'Bootcamp Class'));
-
-        // Resolve join link from sessions belonging to this specific mirrored schedule first
-        $joinLink = '';
-        $schedSession = ($sched->sessions ?? collect())
-            ->filter(fn ($s) => ($s->status ?? '') !== 'cancelled' && (!empty($s->class_link) || !empty($s->zoom_join_url)))
-            ->sortByDesc('session_date')
-            ->first();
-
-        if ($schedSession) {
-            $joinLink = (string) ($schedSession->zoom_join_url ?: $schedSession->class_link);
-        }
-
-        if ($joinLink === '') {
-            $joinLink = (string) ($cls->zoom_join_url ?: ($cls->class_link ?? ''));
-        }
-        if ($joinLink === '' && $cls->sessions) {
-            $fallbackSession = $cls->sessions
-                ->filter(fn ($s) => ($s->status ?? '') !== 'cancelled' && (!empty($s->class_link) || !empty($s->zoom_join_url)))
-                ->sortByDesc('session_date')
-                ->first();
-            if ($fallbackSession) {
-                $joinLink = (string) ($fallbackSession->zoom_join_url ?: $fallbackSession->class_link);
-            }
-        }
-
-        $tutor = $cls->staffs->first(function ($s) {
-            $role = strtolower((string) ($s->pivot->role ?? $s->role ?? ''));
-            return in_array($role, ['lead', 'tutor', 'instructor'], true);
-        }) ?: $cls->staffs->first();
-
-        $tutorName = $tutor
-            ? trim(($tutor->firstname ?? '') . ' ' . ($tutor->surname ?? ''))
-            : 'Assigned Tutor';
-        if ($tutorName === '') {
-            $tutorName = 'Assigned Tutor';
-        }
-
-        $dayLabel = $sched->day_of_week ? ucfirst((string) $sched->day_of_week) : '';
-        $startLabel = $sched->start_time ? Carbon::parse($sched->start_time)->format('g:i A') : '';
-        $endLabel = $sched->end_time ? Carbon::parse($sched->end_time)->format('g:i A') : '';
-        $timeRange = trim($startLabel . ($endLabel ? " - {$endLabel}" : ''));
-        $scheduleText = trim($dayLabel . ($timeRange ? " • {$timeRange}" : '')) ?: 'Flexible Schedule';
-
-        return [
-            'subject_id' => $cls->subject_id,
-            'label' => $label,
-            'exam_tag' => $courseTitle ? strtoupper((string) $courseTitle) : 'MASTERCLASS',
-            'day_of_week' => $sched->day_of_week,
-            'title' => (string) ($cls->title ?: $label),
-            'tutor_name' => $tutorName,
-            'schedule_text' => $scheduleText,
-            'join_link' => trim($joinLink),
         ];
     }
 }

@@ -183,6 +183,14 @@ test('admin can mirror and remove Master Class schedules in bootcamp cleanly', f
     $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/schedules')
         ->assertOk()
         ->assertJsonCount(1, 'data');
+
+    // Available schedules lists only active group schedules not yet mirrored (excludes Chemistry & 1-on-1 private)
+    $avail = $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/available-schedules')
+        ->assertOk();
+    $availIds = collect($avail->json('data'))->pluck('class_schedule_id')->all();
+    expect($availIds)->toContain($physSched->id);
+    expect($availIds)->not->toContain($chemSched->id);
+    expect($availIds)->not->toContain($privSched->id);
 });
 
 test('admin can create, update, toggle, validate options, and delete bootcamp CBTs', function () {

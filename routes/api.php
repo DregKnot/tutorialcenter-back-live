@@ -733,6 +733,7 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
     // Bootcamp Management (Mirrored Schedules, Tracked Class Links, CBTs, Questions, Participants, PIN Reset)
     Route::prefix('bootcamp')->group(function () {
         Route::get('/schedules', [AdminBootcampController::class, 'schedules']);
+        Route::get('/available-schedules', [AdminBootcampController::class, 'availableSchedules']);
         Route::post('/schedules', [AdminBootcampController::class, 'storeSchedule']);
         Route::post('/schedules/{id}/regenerate-token', [AdminBootcampController::class, 'regenerateScheduleToken']);
         Route::get('/schedules/{id}/joins', [AdminBootcampController::class, 'scheduleJoins']);
