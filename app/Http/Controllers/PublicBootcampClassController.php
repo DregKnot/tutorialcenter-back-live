@@ -4,8 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\BootcampClassJoin;
 use App\Models\BootcampParticipant;
-use App\Models\BootcampSubject;
-use App\Models\Classes;
+use App\Models\BootcampSchedule;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -14,38 +13,41 @@ use Illuminate\Support\Facades\DB;
 class PublicBootcampClassController extends Controller
 {
     /**
-     * Public metadata for an unlisted Bootcamp class gateway link.
-     * Mirrors Student Schedule cards while hiding raw host/join URLs until Join is clicked.
+     * Public metadata for an unlisted Bootcamp class gateway link mirroring a MasterClass schedule.
      */
     public function show(Request $request, string $token): JsonResponse
     {
-        $bootcampSubject = BootcampSubject::with('subject.courses')
-            ->where('join_token', $token)
-            ->first();
+        $bootcampSchedule = BootcampSchedule::with([
+            'classSchedule.class.subject.courses',
+            'classSchedule.class.staffs',
+            'classSchedule.class.sessions',
+            'classSchedule.sessions',
+        ])->where('join_token', $token)->first();
 
-        if (!$bootcampSubject) {
+        if (!$bootcampSchedule || !$bootcampSchedule->classSchedule || !$bootcampSchedule->classSchedule->class) {
             return response()->json([
                 'success' => false,
                 'message' => 'This Bootcamp class link is invalid or has been refreshed by an Admin.',
             ], 404);
         }
 
-        $classInfo = $this->resolveActiveGroupClass($bootcampSubject);
+        $classInfo = $this->resolveMirroredSchedule($bootcampSchedule);
         $todayLagos = Carbon::now('Africa/Lagos')->toDateString();
 
         return response()->json([
             'success' => true,
             'data' => [
-                'bootcamp_subject_id' => $bootcampSubject->id,
-                'subject_id' => $bootcampSubject->subject_id,
-                'subject_label' => $bootcampSubject->label,
-                'exam_tag' => $bootcampSubject->exam_tag,
-                'day_of_week' => $bootcampSubject->day_of_week,
+                'bootcamp_schedule_id' => $bootcampSchedule->id,
+                'class_schedule_id' => $bootcampSchedule->class_schedule_id,
+                'subject_id' => $classInfo['subject_id'],
+                'subject_label' => $classInfo['label'],
+                'exam_tag' => $classInfo['exam_tag'],
+                'day_of_week' => $classInfo['day_of_week'],
                 'class_title' => $classInfo['title'],
                 'tutor_name' => $classInfo['tutor_name'],
                 'schedule_text' => $classInfo['schedule_text'],
                 'has_join_link' => !empty($classInfo['join_link']),
-                'join_stats' => self::summarizeJoins($bootcampSubject->id, $todayLagos),
+                'join_stats' => self::summarizeJoins($bootcampSchedule->id, $todayLagos),
             ],
         ]);
     }
@@ -55,11 +57,14 @@ class PublicBootcampClassController extends Controller
      */
     public function join(Request $request, string $token): JsonResponse
     {
-        $bootcampSubject = BootcampSubject::with('subject.courses')
-            ->where('join_token', $token)
-            ->first();
+        $bootcampSchedule = BootcampSchedule::with([
+            'classSchedule.class.subject.courses',
+            'classSchedule.class.staffs',
+            'classSchedule.class.sessions',
+            'classSchedule.sessions',
+        ])->where('join_token', $token)->first();
 
-        if (!$bootcampSubject) {
+        if (!$bootcampSchedule || !$bootcampSchedule->classSchedule || !$bootcampSchedule->classSchedule->class) {
             return response()->json([
                 'success' => false,
                 'message' => 'This Bootcamp class link is invalid or has been refreshed by an Admin.',
@@ -72,11 +77,11 @@ class PublicBootcampClassController extends Controller
             'visitor_id' => ['nullable', 'string', 'max:64'],
         ]);
 
-        $classInfo = $this->resolveActiveGroupClass($bootcampSubject);
+        $classInfo = $this->resolveMirroredSchedule($bootcampSchedule);
         if (empty($classInfo['join_link'])) {
             return response()->json([
                 'success' => false,
-                'message' => 'No Zoom or Google Meet link is scheduled for this subject yet. Please check back before class starts.',
+                'message' => 'No Zoom or Google Meet link is scheduled for this class yet. Please check back before class starts.',
             ], 422);
         }
 
@@ -116,7 +121,7 @@ class PublicBootcampClassController extends Controller
 
         /** @var array{join: BootcampClassJoin, is_rejoin: bool} $result */
         $result = DB::transaction(function () use (
-            $bootcampSubject,
+            $bootcampSchedule,
             $todayLagos,
             $identityKey,
             $participant,
@@ -127,17 +132,15 @@ class PublicBootcampClassController extends Controller
             $now
         ) {
             $existing = BootcampClassJoin::query()
-                ->where('bootcamp_subject_id', $bootcampSubject->id)
+                ->where('bootcamp_schedule_id', $bootcampSchedule->id)
                 ->whereDate('join_date', $todayLagos)
                 ->where('identity_key', $identityKey)
                 ->lockForUpdate()
                 ->first();
 
-            // If this browser clicked anonymously earlier today and now provides a phone number,
-            // merge onto that existing row instead of double-counting it as a brand new student.
             if (!$existing && $phoneNormalized !== '' && $visitorId !== '') {
                 $existing = BootcampClassJoin::query()
-                    ->where('bootcamp_subject_id', $bootcampSubject->id)
+                    ->where('bootcamp_schedule_id', $bootcampSchedule->id)
                     ->whereDate('join_date', $todayLagos)
                     ->where('identity_key', 'visitor:' . $visitorId)
                     ->lockForUpdate()
@@ -168,7 +171,7 @@ class PublicBootcampClassController extends Controller
             }
 
             $created = BootcampClassJoin::create([
-                'bootcamp_subject_id' => $bootcampSubject->id,
+                'bootcamp_schedule_id' => $bootcampSchedule->id,
                 'join_date' => $todayLagos,
                 'identity_key' => $identityKey,
                 'participant_id' => $participant?->id,
@@ -198,18 +201,15 @@ class PublicBootcampClassController extends Controller
                 'is_rejoin' => $isRejoin,
                 'click_count' => (int) $join->click_count,
                 'rejoin_count' => (int) $join->rejoin_count,
-                'join_stats' => self::summarizeJoins($bootcampSubject->id, $todayLagos),
+                'join_stats' => self::summarizeJoins($bootcampSchedule->id, $todayLagos),
             ],
         ]);
     }
 
-    /**
-     * Shared summary metrics for a Bootcamp subject on a given date.
-     */
-    public static function summarizeJoins(int $bootcampSubjectId, string $dateYmd): array
+    public static function summarizeJoins(int $bootcampScheduleId, string $dateYmd): array
     {
         $rows = BootcampClassJoin::query()
-            ->where('bootcamp_subject_id', $bootcampSubjectId)
+            ->where('bootcamp_schedule_id', $bootcampScheduleId)
             ->whereDate('join_date', $dateYmd)
             ->get(['click_count']);
 
@@ -227,63 +227,44 @@ class PublicBootcampClassController extends Controller
         ];
     }
 
-    /**
-     * Find the active group MasterClass linked to this Bootcamp subject.
-     */
-    private function resolveActiveGroupClass(BootcampSubject $bootcampSubject): array
+    private function resolveMirroredSchedule(BootcampSchedule $bootcampSchedule): array
     {
-        $classes = Classes::with(['staffs', 'schedules.sessions', 'sessions'])
-            ->where('subject_id', $bootcampSubject->subject_id)
-            ->where(function ($q) {
-                $q->whereNull('is_private')->orWhere('is_private', false);
-            })
-            ->whereNull('private_student_id')
-            ->orderByDesc('id')
-            ->get();
+        $sched = $bootcampSchedule->classSchedule;
+        $cls = $sched->class;
+        $subject = $cls->subject;
+        $courseTitle = $subject?->courses?->first()?->title;
+        $label = $courseTitle && $subject
+            ? "{$courseTitle} — {$subject->name}"
+            : ($subject?->name ?: ($cls->title ?: 'Bootcamp Class'));
 
-        $activeClass = $classes->first(function (Classes $cls) {
-            $status = strtolower(trim((string) ($cls->status ?? 'active')));
-            return !in_array($status, ['cancelled', 'canceled', 'inactive'], true);
-        });
+        // Resolve join link from sessions belonging to this specific mirrored schedule first
+        $joinLink = '';
+        $schedSession = ($sched->sessions ?? collect())
+            ->filter(fn ($s) => ($s->status ?? '') !== 'cancelled' && (!empty($s->class_link) || !empty($s->zoom_join_url)))
+            ->sortByDesc('session_date')
+            ->first();
 
-        if (!$activeClass) {
-            return [
-                'title' => $bootcampSubject->label,
-                'tutor_name' => 'Assigned Tutor',
-                'schedule_text' => $bootcampSubject->day_of_week
-                    ? ucfirst($bootcampSubject->day_of_week) . ' Class'
-                    : 'Schedule pending',
-                'join_link' => '',
-            ];
+        if ($schedSession) {
+            $joinLink = (string) ($schedSession->zoom_join_url ?: $schedSession->class_link);
         }
 
-        // Extract join URL (class-level fallback or scheduled session class_link)
-        $joinLink = (string) ($activeClass->zoom_join_url ?: ($activeClass->class_link ?? ''));
-        if ($joinLink === '' && $activeClass->sessions) {
-            $sessionWithLink = $activeClass->sessions
+        if ($joinLink === '') {
+            $joinLink = (string) ($cls->zoom_join_url ?: ($cls->class_link ?? ''));
+        }
+        if ($joinLink === '' && $cls->sessions) {
+            $fallbackSession = $cls->sessions
+                ->filter(fn ($s) => ($s->status ?? '') !== 'cancelled' && (!empty($s->class_link) || !empty($s->zoom_join_url)))
                 ->sortByDesc('session_date')
-                ->first(fn ($sess) => !empty($sess->class_link) || !empty($sess->zoom_join_url));
-            if ($sessionWithLink) {
-                $joinLink = (string) ($sessionWithLink->zoom_join_url ?: $sessionWithLink->class_link);
-            }
-        }
-        if ($joinLink === '' && $activeClass->schedules) {
-            foreach ($activeClass->schedules as $sched) {
-                foreach ($sched->sessions ?? [] as $sess) {
-                    $cand = (string) ($sess->zoom_join_url ?: ($sess->class_link ?? ''));
-                    if ($cand !== '') {
-                        $joinLink = $cand;
-                        break 2;
-                    }
-                }
+                ->first();
+            if ($fallbackSession) {
+                $joinLink = (string) ($fallbackSession->zoom_join_url ?: $fallbackSession->class_link);
             }
         }
 
-        // Extract lead tutor name
-        $tutor = $activeClass->staffs->first(function ($s) {
+        $tutor = $cls->staffs->first(function ($s) {
             $role = strtolower((string) ($s->pivot->role ?? $s->role ?? ''));
             return in_array($role, ['lead', 'tutor', 'instructor'], true);
-        }) ?: $activeClass->staffs->first();
+        }) ?: $cls->staffs->first();
 
         $tutorName = $tutor
             ? trim(($tutor->firstname ?? '') . ' ' . ($tutor->surname ?? ''))
@@ -292,23 +273,18 @@ class PublicBootcampClassController extends Controller
             $tutorName = 'Assigned Tutor';
         }
 
-        // Extract matching schedule text
-        $preferredDay = strtolower(trim((string) ($bootcampSubject->day_of_week ?? '')));
-        $sched = ($preferredDay !== ''
-            ? $activeClass->schedules->first(fn ($s) => strtolower(trim((string) $s->day_of_week)) === $preferredDay)
-            : null) ?: $activeClass->schedules->first();
-
-        $scheduleText = 'Flexible Schedule';
-        if ($sched) {
-            $dayLabel = $sched->day_of_week ? ucfirst((string) $sched->day_of_week) : '';
-            $startLabel = $sched->start_time ? Carbon::parse($sched->start_time)->format('g:i A') : '';
-            $endLabel = $sched->end_time ? Carbon::parse($sched->end_time)->format('g:i A') : '';
-            $timeRange = trim($startLabel . ($endLabel ? " - {$endLabel}" : ''));
-            $scheduleText = trim($dayLabel . ($timeRange ? " • {$timeRange}" : '')) ?: 'Flexible Schedule';
-        }
+        $dayLabel = $sched->day_of_week ? ucfirst((string) $sched->day_of_week) : '';
+        $startLabel = $sched->start_time ? Carbon::parse($sched->start_time)->format('g:i A') : '';
+        $endLabel = $sched->end_time ? Carbon::parse($sched->end_time)->format('g:i A') : '';
+        $timeRange = trim($startLabel . ($endLabel ? " - {$endLabel}" : ''));
+        $scheduleText = trim($dayLabel . ($timeRange ? " • {$timeRange}" : '')) ?: 'Flexible Schedule';
 
         return [
-            'title' => (string) ($activeClass->title ?: $bootcampSubject->label),
+            'subject_id' => $cls->subject_id,
+            'label' => $label,
+            'exam_tag' => $courseTitle ? strtoupper((string) $courseTitle) : 'MASTERCLASS',
+            'day_of_week' => $sched->day_of_week,
+            'title' => (string) ($cls->title ?: $label),
             'tutor_name' => $tutorName,
             'schedule_text' => $scheduleText,
             'join_link' => trim($joinLink),

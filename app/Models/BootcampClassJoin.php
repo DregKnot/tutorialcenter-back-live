@@ -9,7 +9,7 @@ class BootcampClassJoin extends Model
     protected $table = 'bootcamp_class_joins';
 
     protected $fillable = [
-        'bootcamp_subject_id',
+        'bootcamp_schedule_id',
         'join_date',
         'identity_key',
         'participant_id',
@@ -24,7 +24,7 @@ class BootcampClassJoin extends Model
     ];
 
     protected $casts = [
-        'bootcamp_subject_id' => 'integer',
+        'bootcamp_schedule_id' => 'integer',
         'participant_id' => 'integer',
         'join_date' => 'date',
         'click_count' => 'integer',
@@ -41,9 +41,9 @@ class BootcampClassJoin extends Model
         return max(0, ((int) $this->click_count) - 1);
     }
 
-    public function bootcampSubject()
+    public function bootcampSchedule()
     {
-        return $this->belongsTo(BootcampSubject::class, 'bootcamp_subject_id');
+        return $this->belongsTo(BootcampSchedule::class, 'bootcamp_schedule_id');
     }
 
     public function participant()

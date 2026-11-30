@@ -20,41 +20,41 @@ return new class extends Migration
             $table->timestamps();
         });
 
-        Schema::create('bootcamp_subjects', function (Blueprint $table) {
+        // Thin bookmark linking Bootcamp directly to existing Master Class schedules (no duplicate data)
+        Schema::create('bootcamp_schedules', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('subject_id')->unique()->constrained('subjects')->cascadeOnDelete();
-            $table->string('day_of_week', 20)->nullable(); // monday..sunday or null
-            $table->string('custom_label', 120)->nullable();
+            $table->foreignId('class_schedule_id')->unique()->constrained('class_schedules')->cascadeOnDelete();
             $table->unsignedInteger('display_order')->default(0);
             $table->string('join_token', 64)->unique();
             $table->timestamps();
         });
 
+        // Tracks first-time joins vs rejoins per mirrored schedule and session date
         Schema::create('bootcamp_class_joins', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('bootcamp_subject_id')->constrained('bootcamp_subjects')->cascadeOnDelete();
+            $table->foreignId('bootcamp_schedule_id')->constrained('bootcamp_schedules')->cascadeOnDelete();
             $table->date('join_date'); // Africa/Lagos session date
-            $table->string('identity_key', 64); // phone:<normalized> or visitor:<uuid> or ip:<hash>
+            $table->string('identity_key', 64); // phone:<normalized>, visitor:<uuid>, or ip:<hash>
             $table->foreignId('participant_id')->nullable()->constrained('bootcamp_participants')->nullOnDelete();
             $table->string('visitor_id', 64)->nullable();
             $table->string('phone_normalized', 32)->nullable()->index();
             $table->string('full_name', 255)->nullable();
-            $table->unsignedInteger('click_count')->default(1); // 1 = initial join; >=2 means rejoins = click_count - 1
+            $table->unsignedInteger('click_count')->default(1); // 1 = initial join; >=2 => rejoins = click_count - 1
             $table->timestamp('first_joined_at');
             $table->timestamp('last_joined_at');
             $table->string('ip_address', 45)->nullable();
             $table->string('user_agent', 255)->nullable();
             $table->timestamps();
 
-            $table->unique(['bootcamp_subject_id', 'join_date', 'identity_key'], 'bootcamp_joins_unique_identity');
-            $table->index(['bootcamp_subject_id', 'join_date'], 'bootcamp_joins_subject_date_idx');
+            $table->unique(['bootcamp_schedule_id', 'join_date', 'identity_key'], 'bootcamp_joins_unique_identity');
+            $table->index(['bootcamp_schedule_id', 'join_date'], 'bootcamp_joins_sched_date_idx');
         });
 
         Schema::create('bootcamp_cbts', function (Blueprint $table) {
             $table->id();
             $table->string('title', 255);
             $table->foreignId('subject_id')->nullable()->constrained('subjects')->nullOnDelete();
-            $table->string('subject_track', 64)->nullable()->index(); // optional legacy slug
+            $table->string('subject_track', 64)->nullable()->index();
             $table->date('exam_date')->index(); // Exact exam day (Africa/Lagos)
             $table->string('access_token', 64)->unique();
             $table->unsignedInteger('duration_minutes')->default(20);
@@ -99,7 +99,7 @@ return new class extends Migration
             $table->index(['bootcamp_cbt_id', 'score', 'time_taken_seconds']);
         });
 
-        $this->seedDefaultBootcampSubjects();
+        $this->seedInitialGroupSchedules();
     }
 
     public function down(): void
@@ -108,81 +108,51 @@ return new class extends Migration
         Schema::dropIfExists('bootcamp_cbt_questions');
         Schema::dropIfExists('bootcamp_cbts');
         Schema::dropIfExists('bootcamp_class_joins');
-        Schema::dropIfExists('bootcamp_subjects');
+        Schema::dropIfExists('bootcamp_schedules');
         Schema::dropIfExists('bootcamp_participants');
     }
 
-    private function seedDefaultBootcampSubjects(): void
+    private function seedInitialGroupSchedules(): void
     {
-        if (!Schema::hasTable('subjects') || !Schema::hasTable('course_subject') || !Schema::hasTable('courses')) {
+        if (!Schema::hasTable('class_schedules') || !Schema::hasTable('classes') || !Schema::hasTable('subjects')) {
             return;
         }
 
-        $subjects = DB::table('subjects')
-            ->where('status', 'active')
-            ->get();
-
-        if ($subjects->isEmpty()) {
-            return;
-        }
-
-        $courseLinks = DB::table('course_subject')
-            ->join('courses', 'courses.id', '=', 'course_subject.course_id')
-            ->select('course_subject.subject_id', 'courses.title as course_title')
-            ->get()
-            ->groupBy('subject_id');
-
-        $defaults = [
-            [
-                'day' => 'monday',
-                'label' => 'JAMB Use of English',
-                'sub' => ['use of english', 'english'],
-                'course' => ['jamb', 'utme'],
-            ],
-            [
-                'day' => 'tuesday',
-                'label' => "O'Level English",
-                'sub' => ['english'],
-                'course' => ['o-level', 'olevel', 'waec', 'neco', 'gce'],
-            ],
-            [
-                'day' => 'wednesday',
-                'label' => 'JAMB Mathematics',
-                'sub' => ['mathematics', 'maths', 'math'],
-                'course' => ['jamb', 'utme'],
-            ],
-            [
-                'day' => 'thursday',
-                'label' => "O'Level Mathematics",
-                'sub' => ['mathematics', 'maths', 'math'],
-                'course' => ['o-level', 'olevel', 'waec', 'neco', 'gce'],
-            ],
-        ];
-
-        $order = 1;
-        foreach ($defaults as $rule) {
-            $matchedSubject = $subjects->first(function ($sub) use ($rule, $courseLinks) {
-                $name = strtolower((string) $sub->name);
-                $courseNames = collect($courseLinks->get($sub->id, []))->pluck('course_title')->implode(' ');
-                $courseLower = strtolower($courseNames);
-                $combined = "{$name} {$courseLower}";
-
-                $subOk = collect($rule['sub'])->contains(fn ($kw) => str_contains($name, $kw));
-                $courseOk = collect($rule['course'])->contains(fn ($kw) => str_contains($combined, $kw));
-                return $subOk && $courseOk;
+        $query = DB::table('class_schedules')
+            ->join('classes', 'classes.id', '=', 'class_schedules.class_id')
+            ->join('subjects', 'subjects.id', '=', 'classes.subject_id')
+            ->whereNull('class_schedules.deleted_at')
+            ->whereNull('classes.deleted_at')
+            ->whereNotIn('classes.status', ['inactive', 'cancelled'])
+            ->where(function ($q) {
+                $q->whereRaw('LOWER(subjects.name) LIKE ?', ['%english%'])
+                    ->orWhereRaw('LOWER(subjects.name) LIKE ?', ['%math%']);
             });
 
-            if ($matchedSubject) {
-                DB::table('bootcamp_subjects')->insertOrIgnore([
-                    'subject_id' => $matchedSubject->id,
-                    'day_of_week' => $rule['day'],
-                    'custom_label' => $rule['label'],
-                    'display_order' => $order++,
-                    'join_token' => Str::random(32),
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]);
-            }
+        if (Schema::hasColumn('classes', 'is_private')) {
+            $query->where(function ($q) {
+                $q->whereNull('classes.is_private')->orWhere('classes.is_private', false);
+            });
+        }
+        if (Schema::hasColumn('classes', 'private_student_id')) {
+            $query->whereNull('classes.private_student_id');
+        }
+
+        $schedules = $query
+            ->select('class_schedules.id as schedule_id')
+            ->orderBy('class_schedules.id')
+            ->limit(6)
+            ->get();
+
+        $order = 1;
+        foreach ($schedules as $row) {
+            DB::table('bootcamp_schedules')->insertOrIgnore([
+                'class_schedule_id' => $row->schedule_id,
+                'display_order' => $order++,
+                'join_token' => Str::random(32),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
         }
     }
 };

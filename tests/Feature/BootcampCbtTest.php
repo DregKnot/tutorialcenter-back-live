@@ -91,14 +91,20 @@ function sampleQuestions(int $count = 4): array
     return $list;
 }
 
-test('COO has read-only access on bootcamp subjects and CBTs', function () {
+test('COO has read-only access on bootcamp schedules and CBTs', function () {
     $coo = makeStaff('coo');
     $physics = makeSubject('Physics', 'JAMB');
-
-    $this->withHeaders(staffHeaders($coo))->getJson('/api/admin/bootcamp/subjects')->assertOk();
-    $this->withHeaders(staffHeaders($coo))->postJson('/api/admin/bootcamp/subjects', [
-        'subject_id' => $physics->id,
+    $cls = Classes::create(['subject_id' => $physics->id, 'title' => 'JAMB Physics', 'status' => 'active']);
+    $sched = ClassSchedule::create([
+        'class_id' => $cls->id,
         'day_of_week' => 'friday',
+        'start_time' => '16:00:00',
+        'end_time' => '18:00:00',
+    ]);
+
+    $this->withHeaders(staffHeaders($coo))->getJson('/api/admin/bootcamp/schedules')->assertOk();
+    $this->withHeaders(staffHeaders($coo))->postJson('/api/admin/bootcamp/schedules', [
+        'class_schedule_id' => $sched->id,
     ])->assertStatus(403);
 
     $this->withHeaders(staffHeaders($coo))->postJson('/api/admin/bootcamp/cbts', [
@@ -109,41 +115,72 @@ test('COO has read-only access on bootcamp subjects and CBTs', function () {
     ])->assertStatus(403);
 });
 
-test('admin can add and remove any platform subject in bootcamp', function () {
+test('admin can mirror and remove Master Class schedules in bootcamp cleanly', function () {
     $admin = makeStaff('admin');
     $physics = makeSubject('Physics', 'JAMB');
     $chemistry = makeSubject('Chemistry', "O'Levels");
 
-    // Admin adds Physics & Chemistry dynamically
-    $addPhys = $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/subjects', [
-        'subject_id' => $physics->id,
+    $physCls = Classes::create(['subject_id' => $physics->id, 'title' => 'JAMB Physics', 'status' => 'active']);
+    $physSched = ClassSchedule::create([
+        'class_id' => $physCls->id,
         'day_of_week' => 'friday',
+        'start_time' => '16:00:00',
+        'end_time' => '18:00:00',
+    ]);
+
+    $chemCls = Classes::create(['subject_id' => $chemistry->id, 'title' => "O'Level Chemistry", 'status' => 'active']);
+    $chemSched = ClassSchedule::create([
+        'class_id' => $chemCls->id,
+        'day_of_week' => 'saturday',
+        'start_time' => '10:00:00',
+        'end_time' => '12:00:00',
+    ]);
+
+    $privCls = Classes::create([
+        'subject_id' => $physics->id,
+        'title' => '1-on-1 Physics',
+        'status' => 'active',
+        'is_private' => true,
+    ]);
+    $privSched = ClassSchedule::create([
+        'class_id' => $privCls->id,
+        'day_of_week' => 'sunday',
+        'start_time' => '12:00:00',
+        'end_time' => '13:00:00',
+    ]);
+
+    // Admin mirrors Physics & Chemistry schedules
+    $addPhys = $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/schedules', [
+        'class_schedule_id' => $physSched->id,
     ])->assertCreated()
+        ->assertJsonPath('data.class_schedule_id', $physSched->id)
         ->assertJsonPath('data.subject_id', $physics->id)
         ->assertJsonPath('data.label', 'JAMB — Physics');
 
-    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/subjects', [
-        'subject_id' => $chemistry->id,
-        'day_of_week' => 'saturday',
-        'custom_label' => 'Weekend Chemistry',
-    ])->assertCreated()
-        ->assertJsonPath('data.label', 'Weekend Chemistry');
+    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/schedules', [
+        'class_schedule_id' => $chemSched->id,
+    ])->assertCreated();
 
-    // Duplicate subject blocked
-    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/subjects', [
-        'subject_id' => $physics->id,
+    // Private 1-on-1 schedules & duplicates are blocked
+    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/schedules', [
+        'class_schedule_id' => $privSched->id,
     ])->assertStatus(422);
 
-    $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/subjects')
+    $this->withHeaders(staffHeaders($admin))->postJson('/api/admin/bootcamp/schedules', [
+        'class_schedule_id' => $physSched->id,
+    ])->assertStatus(422);
+
+    $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/schedules')
         ->assertOk()
         ->assertJsonCount(2, 'data');
 
-    // Remove Physics cleanly
+    // Remove mirrored schedule without deleting Master Class
     $this->withHeaders(staffHeaders($admin))
-        ->deleteJson('/api/admin/bootcamp/subjects/' . $addPhys->json('data.id'))
+        ->deleteJson('/api/admin/bootcamp/schedules/' . $addPhys->json('data.id'))
         ->assertOk();
 
-    $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/subjects')
+    expect(ClassSchedule::find($physSched->id))->not->toBeNull();
+    $this->withHeaders(staffHeaders($admin))->getJson('/api/admin/bootcamp/schedules')
         ->assertOk()
         ->assertJsonCount(1, 'data');
 });
@@ -550,13 +587,12 @@ test('tracks bootcamp class link joins vs rejoins accurately across phone and vi
     ]);
 
     $subRes = $this->withHeaders(staffHeaders($admin))
-        ->postJson('/api/admin/bootcamp/subjects', [
-            'subject_id' => $math->id,
-            'day_of_week' => 'friday',
+        ->postJson('/api/admin/bootcamp/schedules', [
+            'class_schedule_id' => $sched->id,
         ])
         ->assertCreated();
 
-    $bcSubjectId = $subRes->json('data.id');
+    $bcScheduleId = $subRes->json('data.id');
     $joinToken = $subRes->json('data.join_token');
     expect($joinToken)->not->toBeEmpty();
 
@@ -619,20 +655,20 @@ test('tracks bootcamp class link joins vs rejoins accurately across phone and vi
     // COO can inspect joins read-only, but cannot regenerate the class token
     app('auth')->forgetGuards();
     $this->withHeaders(staffHeaders($coo))
-        ->getJson("/api/admin/bootcamp/subjects/{$bcSubjectId}/joins")
+        ->getJson("/api/admin/bootcamp/schedules/{$bcScheduleId}/joins")
         ->assertOk()
         ->assertJsonPath('data.summary.unique_students', 2)
         ->assertJsonPath('data.summary.rejoins', 3)
         ->assertJsonPath('data.summary.total_clicks', 5);
 
     $this->withHeaders(staffHeaders($coo))
-        ->postJson("/api/admin/bootcamp/subjects/{$bcSubjectId}/regenerate-token")
+        ->postJson("/api/admin/bootcamp/schedules/{$bcScheduleId}/regenerate-token")
         ->assertForbidden();
 
     // Admin can regenerate tracked class token, invalidating the old token
     app('auth')->forgetGuards();
     $regen = $this->withHeaders(staffHeaders($admin))
-        ->postJson("/api/admin/bootcamp/subjects/{$bcSubjectId}/regenerate-token")
+        ->postJson("/api/admin/bootcamp/schedules/{$bcScheduleId}/regenerate-token")
         ->assertOk();
     expect($regen->json('data.join_token'))->not->toBe($joinToken);
 

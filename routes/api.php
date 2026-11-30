@@ -730,13 +730,13 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
         Route::get('/student/{studentId}/subject/{subjectId}', [LessonProgressController::class, 'studentProgress']);
     });
 
-    // Bootcamp Management (Subjects, Tracked Class Links, CBTs, Questions, Participants, PIN Reset)
+    // Bootcamp Management (Mirrored Schedules, Tracked Class Links, CBTs, Questions, Participants, PIN Reset)
     Route::prefix('bootcamp')->group(function () {
-        Route::get('/subjects', [AdminBootcampController::class, 'subjects']);
-        Route::post('/subjects', [AdminBootcampController::class, 'storeSubject']);
-        Route::post('/subjects/{id}/regenerate-token', [AdminBootcampController::class, 'regenerateClassToken']);
-        Route::get('/subjects/{id}/joins', [AdminBootcampController::class, 'classJoins']);
-        Route::delete('/subjects/{id}', [AdminBootcampController::class, 'destroySubject']);
+        Route::get('/schedules', [AdminBootcampController::class, 'schedules']);
+        Route::post('/schedules', [AdminBootcampController::class, 'storeSchedule']);
+        Route::post('/schedules/{id}/regenerate-token', [AdminBootcampController::class, 'regenerateScheduleToken']);
+        Route::get('/schedules/{id}/joins', [AdminBootcampController::class, 'scheduleJoins']);
+        Route::delete('/schedules/{id}', [AdminBootcampController::class, 'destroySchedule']);
         Route::get('/cbts', [AdminBootcampController::class, 'index']);
         Route::post('/cbts', [AdminBootcampController::class, 'store']);
         Route::get('/cbts/{id}', [AdminBootcampController::class, 'show']);
