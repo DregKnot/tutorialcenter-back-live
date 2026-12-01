@@ -94,7 +94,7 @@ class PublicBootcampClassController extends Controller
         $visitorId = isset($validated['visitor_id'])
             ? preg_replace('/[^A-Za-z0-9\-_]/', '', trim((string) $validated['visitor_id']))
             : '';
-        $visitorId = substr($visitorId, 0, 64);
+        $visitorId = substr($visitorId, 0, 56);
 
         $fullName = isset($validated['full_name'])
             ? preg_replace('/\s+/', ' ', trim((string) $validated['full_name']))
@@ -109,11 +109,11 @@ class PublicBootcampClassController extends Controller
         }
 
         if ($phoneNormalized !== '') {
-            $identityKey = 'phone:' . $phoneNormalized;
+            $identityKey = substr('phone:' . $phoneNormalized, 0, 64);
         } elseif ($visitorId !== '') {
             $identityKey = 'visitor:' . $visitorId;
         } else {
-            $identityKey = 'ip:' . hash('sha256', ($request->ip() ?? 'unknown') . '|' . substr((string) $request->userAgent(), 0, 120));
+            $identityKey = 'ip:' . substr(hash('sha256', ($request->ip() ?? 'unknown') . '|' . substr((string) $request->userAgent(), 0, 120)), 0, 56);
         }
 
         $todayLagos = Carbon::now('Africa/Lagos')->toDateString();
