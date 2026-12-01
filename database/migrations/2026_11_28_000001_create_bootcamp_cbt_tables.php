@@ -106,8 +106,12 @@ return new class extends Migration
                 $table->timestamp('submitted_at')->nullable()->index();
                 $table->timestamps();
 
-                $table->unique(['bootcamp_cbt_id', 'participant_id']);
-                $table->index(['bootcamp_cbt_id', 'score', 'time_taken_seconds']);
+                $table->unique(['bootcamp_cbt_id', 'participant_id'], 'bootcamp_attempts_unique_pair');
+                $table->index(['bootcamp_cbt_id', 'score', 'time_taken_seconds'], 'bootcamp_attempts_rank_idx');
+            });
+        } elseif (!Schema::hasIndex('bootcamp_cbt_attempts', 'bootcamp_attempts_rank_idx')) {
+            Schema::table('bootcamp_cbt_attempts', function (Blueprint $table) {
+                $table->index(['bootcamp_cbt_id', 'score', 'time_taken_seconds'], 'bootcamp_attempts_rank_idx');
             });
         }
 
