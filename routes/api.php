@@ -39,6 +39,9 @@ use App\Http\Controllers\LessonController;
 use App\Http\Controllers\LessonMaterialController;
 use App\Http\Controllers\QuizController;
 use App\Http\Controllers\LessonProgressController;
+use App\Http\Controllers\AdminBootcampController;
+use App\Http\Controllers\PublicBootcampCbtController;
+use App\Http\Controllers\PublicBootcampClassController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -54,6 +57,19 @@ Route::get('/subjects', [SubjectController::class, 'index']); // Public: List al
 Route::get('/cognitive-tests', [CognitiveTestController::class, 'index']);
 Route::post('/cognitive-tests/start', [CognitiveTestController::class, 'store']);
 Route::post('/cognitive-tests/{cognitiveTest}/complete', [CognitiveTestController::class, 'complete']);
+
+// Unlisted Public Bootcamp CBT & Class Gateway Routes
+Route::prefix('public/bootcamp/cbt/{token}')->middleware('throttle:60,1')->group(function () {
+    Route::get('/', [PublicBootcampCbtController::class, 'show']);
+    Route::post('/register', [PublicBootcampCbtController::class, 'register']);
+    Route::post('/login', [PublicBootcampCbtController::class, 'login']);
+    Route::post('/start', [PublicBootcampCbtController::class, 'start']);
+    Route::post('/submit', [PublicBootcampCbtController::class, 'submit']);
+});
+Route::prefix('public/bootcamp/class/{token}')->middleware('throttle:90,1')->group(function () {
+    Route::get('/', [PublicBootcampClassController::class, 'show']);
+    Route::post('/join', [PublicBootcampClassController::class, 'join']);
+});
 Route::post('/course/enrollment', [CourseController::class, 'courseEnroll']); // Public: Enroll in a course
 Route::post('/subject/enrollment', [SubjectController::class, 'subjectEnroll']); // Public: Enroll in a subject
 Route::get('/courses/{courseId}/subjects', [SubjectController::class, 'subjectsByCourse']); // Public: List subjects by course
@@ -76,7 +92,7 @@ Route::get('/blogs', [BlogController::class, 'index']);
 Route::get('/blogs/categories', [BlogController::class, 'categories']);
 Route::get('/blogs/{slug}', [BlogController::class, 'show']);
 Route::post('/blogs/{id}/comments', [BlogController::class, 'storeComment']);
- // Public: Process payment
+// Public: Process payment
 
 /*
 |--------------------------------------------------------------------------
@@ -129,7 +145,7 @@ Route::prefix('students')->middleware(['auth:sanctum', 'auth:student'])->group(f
     Route::get('/achievements', [StudentAchievementController::class, 'index']); // List active achievements and earned awards
     Route::get('/achievements/progress', [StudentAchievementController::class, 'progress']); // Get milestone, streak, time, and weekly progress
     Route::get('/leaderboard', [AdminDashboardAnalyticsController::class, 'leaderboard']); // Leaderboard
-        Route::get('/leaderboard/students/{id}', [AdminDashboardAnalyticsController::class, 'studentLeaderboardDetail']); // Student Subject & Daily Leaderboard Detail
+    Route::get('/leaderboard/students/{id}', [AdminDashboardAnalyticsController::class, 'studentLeaderboardDetail']); // Student Subject & Daily Leaderboard Detail
     Route::post('/zoom/signature', [ZoomController::class, 'generateSignature']);
     Route::post('/logout', [StudentController::class, 'logout']); // Logout Method
     Route::get('/streak', [StudentController::class, 'learningStreak']); // Get ongoing and maximum learning streak
@@ -201,7 +217,7 @@ Route::prefix('students')->middleware(['auth:sanctum', 'auth:student'])->group(f
 
 
 
-        // Support Routes
+    // Support Routes
     Route::prefix('support')->group(function () {
         Route::get('/', [SupportController::class, 'index']); // List my support tickets
         Route::post('/', [SupportController::class, 'store']); // Create a new support ticket
@@ -275,7 +291,7 @@ Route::prefix('guardians')->middleware(['auth:sanctum', 'auth:guardian'])->group
     Route::get('/dashboard/wards/{student_id}/subscription', [GuardianDashboardController::class, 'getWardSubscription']);
     Route::get('/dashboard/wards/{student_id}/weekly-report', [GuardianDashboardController::class, 'getWardWeeklyReport']);
     Route::get('/dashboard/wards/{student_id}/performance-details', [GuardianDashboardController::class, 'getWardDetailedPerformance']);
-        Route::get('/audit-logs', [GuardianDashboardController::class, 'getWardAuditLogs']);
+    Route::get('/audit-logs', [GuardianDashboardController::class, 'getWardAuditLogs']);
     Route::post('/wards/create-or-link', [GuardianDashboardController::class, 'createOrLinkWard']);
     Route::get('/payments/history', [GuardianDashboardController::class, 'getPaymentHistory']);
     Route::post('/payments/training/renew', [GuardianDashboardController::class, 'renewTrainingSubscription']);
@@ -450,7 +466,7 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
     });
 
     Route::prefix('staffs')->group(function () {
-    Route::post('/classes/tutor-report', [\App\Http\Controllers\FeedbackController::class, 'storeTutorReport']);
+        Route::post('/classes/tutor-report', [\App\Http\Controllers\FeedbackController::class, 'storeTutorReport']);
 
         Route::get('/all', [StaffController::class, 'index']); // List all staff members
         Route::get('/{id}', [StaffController::class, 'show']); // View a specific staff member's details
@@ -712,6 +728,26 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
     Route::prefix('course-progress')->group(function () {
         Route::get('/subject/{subjectId}/overview', [LessonProgressController::class, 'subjectOverview']);
         Route::get('/student/{studentId}/subject/{subjectId}', [LessonProgressController::class, 'studentProgress']);
+    });
+
+    // Bootcamp Management (Mirrored Schedules, Tracked Class Links, CBTs, Questions, Participants, PIN Reset)
+    Route::prefix('bootcamp')->group(function () {
+        Route::get('/schedules', [AdminBootcampController::class, 'schedules']);
+        Route::get('/available-schedules', [AdminBootcampController::class, 'availableSchedules']);
+        Route::post('/schedules', [AdminBootcampController::class, 'storeSchedule']);
+        Route::post('/schedules/{id}/regenerate-token', [AdminBootcampController::class, 'regenerateScheduleToken']);
+        Route::get('/schedules/{id}/joins', [AdminBootcampController::class, 'scheduleJoins']);
+        Route::delete('/schedules/{id}', [AdminBootcampController::class, 'destroySchedule']);
+        Route::get('/cbts', [AdminBootcampController::class, 'index']);
+        Route::post('/cbts', [AdminBootcampController::class, 'store']);
+        Route::get('/cbts/{id}', [AdminBootcampController::class, 'show']);
+        Route::put('/cbts/{id}', [AdminBootcampController::class, 'update']);
+        Route::patch('/cbts/{id}/toggle-active', [AdminBootcampController::class, 'toggleActive']);
+        Route::post('/cbts/{id}/regenerate-token', [AdminBootcampController::class, 'regenerateToken']);
+        Route::delete('/cbts/{id}', [AdminBootcampController::class, 'destroy']);
+        Route::post('/upload-image', [AdminBootcampController::class, 'uploadImage']);
+        Route::get('/participants', [AdminBootcampController::class, 'participants']);
+        Route::post('/participants/{id}/reset-pin', [AdminBootcampController::class, 'resetParticipantPin']);
     });
 });
 

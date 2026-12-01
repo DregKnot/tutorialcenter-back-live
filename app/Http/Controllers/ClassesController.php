@@ -2223,22 +2223,79 @@ class ClassesController extends Controller
             }
 
             $hasActiveCourse = $activeCourseEnrollments->isNotEmpty();
+            $activeCourseEnrollmentIds = $activeCourseEnrollments->pluck('id')->filter()->unique();
             $activeCourseIds = $activeCourseEnrollments->pluck('course_id')->filter()->unique();
 
-            // 1. Get Subject IDs registered by this student under their active enrollments
-            $subjectIds = $hasActiveCourse
-                ? $student->subjectEnrollments()->whereNull('deleted_at')->pluck('subject_id')->unique()->values()
-                : collect([]);
-
-            // If subject enrollments are empty, pull subject IDs linked to the active enrolled courses
-            if ($subjectIds->isEmpty() && $activeCourseIds->isNotEmpty()) {
-                $subjectIds = \App\Models\Subject::whereHas('courses', function ($q) use ($activeCourseIds) {
-                    $q->whereIn('courses.id', $activeCourseIds);
-                })->pluck('id');
-            }
-
-            // Check if student has an active enrollment in any O-Level exam (WAEC: 2, NECO: 3, GCE: 4)
+            // Check if student has an active enrollment in O-Level exams (WAEC: 2, NECO: 3, GCE: 4) or JAMB (1)
             $isOLevelStudent = $activeCourseIds->intersect([2, 3, 4])->isNotEmpty();
+            $isJambStudent = $activeCourseIds->contains(1);
+
+            // 1. Get Subject IDs registered by this student strictly under their ACTIVE course enrollments
+            $subjectIds = collect([]);
+            $oLevelSubjectNames = collect([]);
+
+            if ($hasActiveCourse) {
+                $activeSubjectEnrollments = $student->subjectEnrollments()
+                    ->with('subject:id,name')
+                    ->whereIn('course_enrollment_id', $activeCourseEnrollmentIds)
+                    ->whereNull('deleted_at')
+                    ->get();
+
+                $subjectIds = $activeSubjectEnrollments->pluck('subject_id')->filter()->unique()->values();
+
+                // Only fall back to course-linked subjects for active enrollments that have zero subject rows
+                $enrolledIdsWithSubjects = $activeSubjectEnrollments->pluck('course_enrollment_id')->unique();
+                $courseIdsWithoutSubjects = $activeCourseEnrollments
+                    ->whereNotIn('id', $enrolledIdsWithSubjects)
+                    ->pluck('course_id')
+                    ->filter()
+                    ->unique();
+
+                if ($courseIdsWithoutSubjects->isNotEmpty()) {
+                    $fallbackSubjectIds = \App\Models\Subject::whereHas('courses', function ($q) use ($courseIdsWithoutSubjects) {
+                        $q->whereIn('courses.id', $courseIdsWithoutSubjects);
+                    })->pluck('id');
+                    $subjectIds = $subjectIds->merge($fallbackSubjectIds)->unique()->values();
+                }
+
+                if ($isOLevelStudent) {
+                    $oLevelEnrollmentIds = $activeCourseEnrollments
+                        ->whereIn('course_id', [2, 3, 4])
+                        ->pluck('id');
+
+                    $oLevelSubjectIds = $activeSubjectEnrollments
+                        ->whereIn('course_enrollment_id', $oLevelEnrollmentIds)
+                        ->pluck('subject_id')
+                        ->filter();
+
+                    if ($oLevelSubjectIds->isEmpty()) {
+                        $oLevelCourseIds = $activeCourseIds->intersect([2, 3, 4]);
+                        $oLevelSubjectIds = \App\Models\Subject::whereHas('courses', function ($q) use ($oLevelCourseIds) {
+                            $q->whereIn('courses.id', $oLevelCourseIds);
+                        })->pluck('id');
+                    }
+
+                    $oLevelSubjectNames = \App\Models\Subject::whereIn('id', $oLevelSubjectIds)
+                        ->pluck('name')
+                        ->flatMap(function ($name) {
+                            $norm = strtolower(trim((string) $name));
+                            if ($norm === '') {
+                                return [];
+                            }
+                            $variants = [$norm];
+                            if ($norm === 'english language') {
+                                $variants[] = 'english';
+                            } elseif ($norm === 'english') {
+                                $variants[] = 'english language';
+                            } elseif ($norm === 'furher mathematics') {
+                                $variants[] = 'further mathematics';
+                            }
+                            return $variants;
+                        })
+                        ->unique()
+                        ->values();
+                }
+            }
 
             // 2. Base Query for Class Sessions
             if (!$hasActiveCourse && $hasActivePrivateClasses) {
@@ -2256,7 +2313,7 @@ class ClassesController extends Controller
                             ->where('private_student_id', $student->id);
                     });
             } else {
-                // Active course subscription: student sees public masterclasses + their private classes
+                // Active course subscription: student sees enrolled public masterclasses + their private classes
                 $sessionQuery = ClassSession::with([
                     'class.subject',
                     'class.staffs',
@@ -2264,30 +2321,21 @@ class ClassesController extends Controller
                         $q->where('student_id', $student->id);
                     }
                 ])
-                    ->whereHas('class', function ($q) use ($subjectIds, $isOLevelStudent, $activeCourseIds, $student) {
+                    ->whereHas('class', function ($q) use ($subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames, $student) {
                         $q->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled']);
-                        $q->where(function ($subQ) use ($subjectIds, $isOLevelStudent, $activeCourseIds, $student) {
+                        $q->where(function ($subQ) use ($subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames, $student) {
                             // 1. Designated private classes for this student
                             $subQ->where(function ($privQ) use ($student) {
                                 $privQ->where('is_private', true)
                                     ->where('private_student_id', $student->id);
                             })
-                                // 2. Public group masterclasses in enrolled subjects/courses
-                                ->orWhere(function ($pubQ) use ($subjectIds, $isOLevelStudent, $activeCourseIds) {
-                                $pubQ->where('is_private', false)
-                                    ->where(function ($classQ) use ($subjectIds, $isOLevelStudent, $activeCourseIds) {
-                                        if ($subjectIds->isNotEmpty()) {
-                                            $classQ->whereIn('subject_id', $subjectIds);
-                                        }
-                                        if ($isOLevelStudent) {
-                                            $classQ->orWhere('title', 'LIKE', 'O-Level%')
-                                                ->orWhere('title', 'LIKE', 'O-LEVEL%');
-                                        }
-                                        if ($activeCourseIds->isNotEmpty()) {
-                                            $classQ->orWhereHas('subject.courses', fn($cQ) => $cQ->whereIn('courses.id', $activeCourseIds));
-                                        }
-                                    });
-                            });
+                                // 2. Public group masterclasses strictly matching active enrolled subjects & tracks
+                                ->orWhere(function ($pubQ) use ($subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames) {
+                                    $pubQ->where('is_private', false)
+                                        ->where(function ($classQ) use ($subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames) {
+                                            $this->applyStudentPublicClassFilter($classQ, $subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames);
+                                        });
+                                });
                         });
                     });
             }
@@ -2511,17 +2559,8 @@ class ClassesController extends Controller
                 ])
                     ->where('is_private', false)
                     ->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled'])
-                    ->where(function ($classQ) use ($subjectIds, $isOLevelStudent, $activeCourseIds) {
-                        if ($subjectIds->isNotEmpty()) {
-                            $classQ->whereIn('subject_id', $subjectIds);
-                        }
-                        if ($isOLevelStudent) {
-                            $classQ->orWhere('title', 'LIKE', 'O-Level%')
-                                ->orWhere('title', 'LIKE', 'O-LEVEL%');
-                        }
-                        if ($activeCourseIds->isNotEmpty()) {
-                            $classQ->orWhereHas('subject.courses', fn($cQ) => $cQ->whereIn('courses.id', $activeCourseIds));
-                        }
+                    ->where(function ($classQ) use ($subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames) {
+                        $this->applyStudentPublicClassFilter($classQ, $subjectIds, $isOLevelStudent, $isJambStudent, $oLevelSubjectNames);
                     })
                     ->get();
             }
@@ -2613,6 +2652,42 @@ class ClassesController extends Controller
     public function studentCalenderSchedule(Request $request)
     {
         return $this->studentClassSchedule($request);
+    }
+
+    /**
+     * Restrict public group masterclasses to the student's active enrolled subjects and exam tracks.
+     */
+    private function applyStudentPublicClassFilter($classQ, $subjectIds, bool $isOLevelStudent, bool $isJambStudent, $oLevelSubjectNames): void
+    {
+        if ($subjectIds->isEmpty() && (!$isOLevelStudent || $oLevelSubjectNames->isEmpty())) {
+            $classQ->whereRaw('1 = 0');
+            return;
+        }
+
+        // Prevent cross-track bleed when a subject is shared between JAMB and O-Level courses
+        if (!$isOLevelStudent) {
+            $classQ->whereRaw("LOWER(TRIM(COALESCE(title, ''))) NOT LIKE 'o-level%'")
+                ->whereRaw("LOWER(TRIM(COALESCE(title, ''))) NOT LIKE 'waec%'")
+                ->whereRaw("LOWER(TRIM(COALESCE(title, ''))) NOT LIKE 'neco%'")
+                ->whereRaw("LOWER(TRIM(COALESCE(title, ''))) NOT LIKE 'gce%'");
+        }
+        if (!$isJambStudent) {
+            $classQ->whereRaw("LOWER(TRIM(COALESCE(title, ''))) NOT LIKE 'jamb%'");
+        }
+
+        $classQ->where(function ($matchQ) use ($subjectIds, $isOLevelStudent, $oLevelSubjectNames) {
+            if ($subjectIds->isNotEmpty()) {
+                $matchQ->whereIn('subject_id', $subjectIds);
+            }
+            if ($isOLevelStudent && $oLevelSubjectNames->isNotEmpty()) {
+                $matchQ->orWhere(function ($oQ) use ($oLevelSubjectNames) {
+                    $oQ->whereRaw("LOWER(TRIM(COALESCE(title, ''))) LIKE 'o-level%'")
+                        ->whereHas('subject', function ($sQ) use ($oLevelSubjectNames) {
+                            $sQ->whereIn(DB::raw('LOWER(TRIM(name))'), $oLevelSubjectNames->all());
+                        });
+                });
+            }
+        });
     }
 
     private function formatStaffScheduleResponse($staff, $nextClass, $todayClasses, $weekSchedule, $upcomingSessions, $allSessions = null)
