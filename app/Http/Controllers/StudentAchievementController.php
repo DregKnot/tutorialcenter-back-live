@@ -9,6 +9,7 @@ use App\Models\StudentSurvey;
 use App\Models\StudentWeeklyPerformance;
 use App\Services\AchievementAwardService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 
 class StudentAchievementController extends Controller
 {
@@ -95,8 +96,8 @@ class StudentAchievementController extends Controller
         $student = $request->user();
         $progress = StudentAchievementProgress::query()
             ->where('student_id', $student->id)
-            ->with('subject:id,name')
-            ->orderBy('progress_key')
+            ->whereNull('subject_id')
+            ->whereIn('progress_key', ['learning_streak', 'lifetime_active_exam_seconds', 'eligible_exam_answers'])
             ->get();
         $streak = $progress->firstWhere('progress_key', 'learning_streak');
         $streakMetadata = $streak?->metadata ?? [];
@@ -108,6 +109,17 @@ class StudentAchievementController extends Controller
             'progress_key',
             'eligible_exam_answers'
         );
+        $lastActivityDate = $streakMetadata['last_activity_date'] ?? null;
+        $timezone = $streakMetadata['timezone'] ?? 'Africa/Lagos';
+        $currentStreak = (int) ($streak?->integer_value ?? 0);
+
+        if ($lastActivityDate && Carbon::parse($lastActivityDate, $timezone)->startOfDay()->lt(
+            now($timezone)->startOfDay()->subDay()
+        )) {
+            $currentStreak = 0;
+        }
+
+        $activeSeconds = (int) ($timeInvestment?->duration_seconds ?? 0);
         $latestWeeklyPerformance = StudentWeeklyPerformance::query()
             ->where('student_id', $student->id)
             ->latest('week_starts_at')
@@ -117,18 +129,18 @@ class StudentAchievementController extends Controller
             'success' => true,
             'data' => [
                 'practice' => [
-                    'eligible_answers' => (int) ($practiceMilestone?->current_value ?? 0),
+                    'eligible_answers' => (int) ($practiceMilestone?->integer_value ?? 0),
                     'next_target' => (int) ($practiceMilestone?->target_value ?? 50),
                     'achieved' => (bool) ($practiceMilestone?->achieved ?? false),
                 ],
                 'streak' => [
-                    'current_streak_days' => (int) ($streak?->current_value ?? 0),
-                    'best_streak_days' => (int) ($streakMetadata['best_streak_days'] ?? 0),
-                    'last_practice_date' => $streakMetadata['last_practice_date'] ?? null,
+                    'current_streak_days' => $currentStreak,
+                    'best_streak_days' => (int) ($streakMetadata['maximum_streak'] ?? 0),
+                    'last_practice_date' => $lastActivityDate,
                 ],
                 'time_investment' => [
-                    'active_seconds' => (int) ($timeInvestment?->current_value ?? 0),
-                    'active_hours' => round(((int) ($timeInvestment?->current_value ?? 0)) / 3600, 2),
+                    'active_seconds' => $activeSeconds,
+                    'active_hours' => round($activeSeconds / 3600, 2),
                     'target_seconds' => (int) ($timeInvestment?->target_value ?? 3600),
                 ],
                 'weekly_accuracy' => [
