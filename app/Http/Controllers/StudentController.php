@@ -20,6 +20,7 @@ use App\Services\BulkSMSService;
 use App\Services\EmailVerificationService;
 use App\Services\OnboardingAchievementService;
 use App\Services\StudentNotificationService;
+use App\Support\PhoneNumber;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -172,7 +173,7 @@ class StudentController extends Controller
                     'string',
                     'exists:students,tel',
                     'required_without:email',
-                    'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                    PhoneNumber::validationRule(),
                 ],
             ]);
 
@@ -231,7 +232,7 @@ class StudentController extends Controller
                     'string',
                     'exists:students,tel',
                     'required_without:email',
-                    'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                    PhoneNumber::validationRule(),
                 ],
                 'otp' => 'required|string',
                 'password' => [
@@ -375,7 +376,7 @@ class StudentController extends Controller
                 'address' => 'nullable|string',
                 'department' => 'nullable|string|max:100',
                 'email' => 'nullable|email|max:100',
-                'tel' => 'nullable|string|max:20',
+                'tel' => 'nullable|string|max:25',
             ]);
 
             if ($validator->fails()) {
@@ -476,6 +477,10 @@ class StudentController extends Controller
     // Version 1: Basic registration with separate biodata completion
     public function registerWithBiodata(Request $request)
     {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+
         // 1. Validate everything
         $validator = Validator::make($request->all(), [
             // Auth fields
@@ -485,7 +490,7 @@ class StudentController extends Controller
                 'string',
                 'unique:students,tel',
                 'required_without:email',
-                'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                PhoneNumber::validationRule(),
             ],
             'password' => [
                 'required',
@@ -676,7 +681,7 @@ class StudentController extends Controller
             if ($type === 'phone') {
                 Validator::make($request->all(), [
                     'value' => [
-                        'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                        PhoneNumber::validationRule(),
                         'unique:students,tel',
                         'different:tel',
                     ],
@@ -1932,6 +1937,10 @@ class StudentController extends Controller
     // Admin: Register a new student and grant complimentary course access
     public function createComplimentaryRegistration(Request $request)
     {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+
         $studentId = $request->input('student_id');
 
         $validated = $request->validate([
@@ -1961,7 +1970,7 @@ class StudentController extends Controller
                 'nullable',
                 'string',
                 'required_without:email',
-                'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                PhoneNumber::validationRule(),
                 $studentId ? Rule::unique('students', 'tel')->ignore($studentId) : Rule::unique('students', 'tel'),
             ],
             'password' => $studentId ? 'nullable|string|min:8|same:confirmPassword' : 'required|string|min:8|same:confirmPassword',
@@ -2327,7 +2336,7 @@ class StudentController extends Controller
             'firstname' => 'required_without:guardian_id|nullable|string|max:50',
             'surname' => 'required_without:guardian_id|nullable|string|max:50',
             'email' => 'nullable|email|max:100',
-            'tel' => 'nullable|string|max:20',
+            'tel' => 'nullable|string|max:25',
             'gender' => 'nullable|in:male,female,others',
             'date_of_birth' => 'nullable|date|before:today',
             'location' => 'nullable|string|max:255',

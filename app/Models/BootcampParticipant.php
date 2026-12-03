@@ -30,20 +30,30 @@ class BootcampParticipant extends Model
      */
     public static function normalizePhone(string $raw): string
     {
-        $digits = preg_replace('/\D+/', '', trim($raw)) ?? '';
+        $trimmed = trim($raw);
+        $hasPlus = str_starts_with($trimmed, '+');
+        $digits = preg_replace('/\D+/', '', $trimmed) ?? '';
 
         if ($digits === '') {
             return '';
         }
 
-        // Convert Nigerian local 11-digit format (0XXXXXXXXXX) to 234XXXXXXXXXX
-        if (strlen($digits) === 11 && str_starts_with($digits, '0')) {
-            return '234' . substr($digits, 1);
+        // Convert international 00 prefix (e.g. 00447911123456) -> 447911123456
+        if (!$hasPlus && str_starts_with($digits, '00') && strlen($digits) >= 9) {
+            return substr($digits, 2);
         }
 
-        // Convert 10-digit Nigerian subscriber number missing leading 0 (e.g. 8012345678)
-        if (strlen($digits) === 10 && preg_match('/^[789][01]\d{8}$/', $digits)) {
-            return '234' . $digits;
+        // Only expand Nigerian local formats when no explicit '+' country prefix was supplied
+        if (!$hasPlus) {
+            // Convert Nigerian local 11-digit format (0XXXXXXXXXX) to 234XXXXXXXXXX
+            if (strlen($digits) === 11 && str_starts_with($digits, '0')) {
+                return '234' . substr($digits, 1);
+            }
+
+            // Convert 10-digit Nigerian subscriber number missing leading 0 (e.g. 8012345678)
+            if (strlen($digits) === 10 && preg_match('/^[789][01]\d{8}$/', $digits)) {
+                return '234' . $digits;
+            }
         }
 
         return $digits;

@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
 use App\Notifications\StaffActivityNotification;
 use App\Services\BulkSMSService;
+use App\Support\PhoneNumber;
 
 class StaffController extends Controller
 {
@@ -138,7 +139,7 @@ class StaffController extends Controller
                     'string',
                     'exists:staffs,tel',
                     'required_without:email',
-                    'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                    PhoneNumber::validationRule(),
                 ],
             ]);
 
@@ -201,7 +202,7 @@ class StaffController extends Controller
                     'string',
                     'exists:staffs,tel',
                     'required_without:email',
-                    'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                    PhoneNumber::validationRule(),
                 ],
                 'otp' => 'required|string',
                 'password' => [
@@ -317,6 +318,10 @@ class StaffController extends Controller
      */
     public function store(Request $request)
     {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+
         // 1. Validate input
         $validator = Validator::make($request->all(), [
             'firstname' => 'required|string|max:50',
@@ -328,7 +333,7 @@ class StaffController extends Controller
                 'required',
                 'string',
                 'unique:staffs,tel',
-                'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                PhoneNumber::validationRule(),
             ],
 
             'gender' => 'required|in:male,female,others',
@@ -431,6 +436,9 @@ class StaffController extends Controller
     {
         try {
             $staff = Staff::findOrFail($id);
+            if ($request->filled('tel')) {
+                $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+            }
             if ($staff->role === 'admin') {
                 return response()->json([
                     'message' => 'Cannot suspend an admin staff.',
@@ -490,6 +498,9 @@ class StaffController extends Controller
     {
         try {
             $staff = Staff::findOrFail($id);
+            if ($request->filled('tel')) {
+                $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+            }
 
             $validator = Validator::make($request->all(), [
                 'firstname' => 'sometimes|required|string|max:50',
@@ -502,7 +513,7 @@ class StaffController extends Controller
                     'required',
                     'string',
                     'unique:staffs,tel,' . $staff->id,
-                    'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                    PhoneNumber::validationRule(),
                 ],
                 'gender' => 'sometimes|in:male,female,others',
                 'profile_picture' => 'sometimes|image|mimes:jpeg,png,jpg|max:2048',
