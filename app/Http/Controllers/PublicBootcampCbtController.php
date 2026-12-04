@@ -553,7 +553,7 @@ class PublicBootcampCbtController extends Controller
     }
 
     /**
-     * Builds Top 3 leaderboard + caller's own ranked entry (so #4+ users see themselves right after Top 3).
+     * Builds Top 3 leaderboard + top 20 entries + caller's own ranked entry (so #4+ users see the full table and their position).
      */
     private function buildLeaderboard(BootcampCbt $cbt, ?int $participantId = null): array
     {
@@ -568,13 +568,18 @@ class PublicBootcampCbtController extends Controller
             ->get()
             ->values()
             ->map(function (BootcampCbtAttempt $attempt, int $index) use ($participantId) {
+                $total = (int) $attempt->total_questions;
+                $score = (int) $attempt->score;
+
                 return [
                     'rank' => $index + 1,
                     'participant_id' => $attempt->participant_id,
                     'full_name' => $attempt->participant?->full_name ?? 'Participant',
-                    'score' => $attempt->score,
-                    'total_questions' => $attempt->total_questions,
+                    'score' => $score,
+                    'total_questions' => $total,
+                    'accuracy' => $total > 0 ? round(($score / $total) * 100, 1) : null,
                     'time_taken_seconds' => $attempt->time_taken_seconds,
+                    'submitted_at' => $attempt->submitted_at?->toIso8601String(),
                     'is_me' => $participantId !== null && $attempt->participant_id === $participantId,
                 ];
             });
@@ -585,6 +590,7 @@ class PublicBootcampCbtController extends Controller
 
         return [
             'top_three' => $ranked->take(3)->values()->all(),
+            'entries' => $ranked->take(20)->values()->all(),
             'my_entry' => $myEntry,
             'total_participants' => $ranked->count(),
         ];

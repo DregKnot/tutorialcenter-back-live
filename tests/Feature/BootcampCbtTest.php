@@ -417,6 +417,7 @@ test('public CBT registers, prevents retakes, scopes record by subject_id, and s
         ->assertJsonPath('data.record.this_week.score', 3)
         ->assertJsonPath('data.record.last_week.score', 14)
         ->assertJsonCount(3, 'data.leaderboard.top_three')
+        ->assertJsonCount(4, 'data.leaderboard.entries')
         ->assertJsonPath('data.leaderboard.my_entry.rank', 4)
         ->assertJsonPath('data.leaderboard.my_entry.full_name', 'Chinedu Okafor');
 
