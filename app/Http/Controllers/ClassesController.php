@@ -28,51 +28,141 @@ use App\Services\StaffNotificationService;
 class ClassesController extends Controller
 {
 
+    private function activeEnrollmentFilter($query, ?array $courseIds = null): void
+    {
+        $now = now();
+
+        $query->where('status', 'active')
+            ->where(function ($subQ) use ($now) {
+                $subQ->whereNull('end_date')
+                    ->orWhere('end_date', '>=', $now);
+            })
+            ->where(function ($payQ) {
+                $payQ->whereNotNull('paid_at')
+                    ->orWhereHas('payments', function ($pq) {
+                        $pq->whereIn('status', ['successful', 'paid']);
+                    })
+                    ->orWhere(function ($unseededQ) {
+                        $unseededQ->whereDoesntHave('payments')
+                            ->where(function ($codeQ) {
+                                $codeQ->whereNull('enrollment_code')
+                                    ->orWhere(function ($nonTempQ) {
+                                        $nonTempQ->where('enrollment_code', 'not like', 'TMP-%')
+                                            ->where('enrollment_code', 'not like', 'TEMP%');
+                                    });
+                            });
+                    });
+            });
+
+        if (!empty($courseIds)) {
+            $query->whereIn('course_id', $courseIds);
+        }
+    }
+
     private function getEnrolledStudentsForSubject($subjectId, $classTitle = null)
     {
-        if (!$subjectId)
+        if (!$subjectId) {
             return collect([]);
-        $isOLevel = $classTitle && (str_starts_with($classTitle, 'O-Level') || str_starts_with($classTitle, 'O-LEVEL'));
+        }
+
+        $normalizedTitle = strtolower(trim((string) $classTitle));
+        $isOLevel = $normalizedTitle !== '' && (
+            str_starts_with($normalizedTitle, 'o-level') ||
+            str_starts_with($normalizedTitle, 'waec') ||
+            str_starts_with($normalizedTitle, 'neco') ||
+            str_starts_with($normalizedTitle, 'gce')
+        );
+        $isJamb = $normalizedTitle !== '' && str_starts_with($normalizedTitle, 'jamb');
 
         if ($isOLevel) {
-            $subject = \App\Models\Subject::find($subjectId);
-            $subjectName = $subject ? explode(' ', strtolower(trim($subject->name)))[0] : null;
+            $subject = Subject::find($subjectId);
+            $normSubject = $subject ? strtolower(trim((string) $subject->name)) : '';
+            $variants = [];
+            if ($normSubject !== '') {
+                $variants[] = $normSubject;
+                if ($normSubject === 'english language') {
+                    $variants[] = 'english';
+                } elseif ($normSubject === 'english') {
+                    $variants[] = 'english language';
+                } elseif ($normSubject === 'furher mathematics') {
+                    $variants[] = 'further mathematics';
+                } elseif ($normSubject === 'further mathematics') {
+                    $variants[] = 'furher mathematics';
+                }
+            }
 
-            return \App\Models\Student::query()
-                ->whereHas('courseEnrollments', function ($cq) {
-                    $cq->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled'])->whereIn('course_id', [2, 3, 4]);
-                })
-                ->whereHas('subjectEnrollments', function ($query) use ($subjectId, $subjectName) {
+            return Student::query()
+                ->whereHas('subjectEnrollments', function ($query) use ($subjectId, $variants) {
                     $query->whereNull('deleted_at')
                         ->whereHas('enrollment', function ($q) {
-                            $q->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled'])
-                                ->where(function ($subQ) {
-                                    $subQ->whereNull('end_date')
-                                        ->orWhere('end_date', '>=', now());
+                            $this->activeEnrollmentFilter($q, [2, 3, 4]);
+                        })
+                        ->where(function ($subMatchQ) use ($subjectId, $variants) {
+                            $subMatchQ->where('subject_id', $subjectId);
+                            if (!empty($variants)) {
+                                $subMatchQ->orWhereHas('subject', function ($sq) use ($variants) {
+                                    $sq->whereIn(DB::raw('LOWER(TRIM(name))'), $variants);
                                 });
+                            }
                         });
-                    if ($subjectName) {
-                        $query->whereHas('subject', function ($sq) use ($subjectName) {
-                            $sq->where('name', 'LIKE', '%' . $subjectName . '%');
-                        });
-                    }
                 })
                 ->get(['id', 'firstname', 'surname', 'email', 'tel', 'profile_picture']);
         }
 
-        return \App\Models\Student::query()
-            ->whereHas('subjectEnrollments', function ($query) use ($subjectId) {
+        return Student::query()
+            ->whereHas('subjectEnrollments', function ($query) use ($subjectId, $isJamb) {
                 $query->where('subject_id', $subjectId)
                     ->whereNull('deleted_at')
-                    ->whereHas('enrollment', function ($q) {
-                        $q->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled'])
-                            ->where(function ($subQ) {
-                                $subQ->whereNull('end_date')
-                                    ->orWhere('end_date', '>=', now());
-                            });
+                    ->whereHas('enrollment', function ($q) use ($isJamb) {
+                        $this->activeEnrollmentFilter($q, $isJamb ? [1] : null);
                     });
             })
             ->get(['id', 'firstname', 'surname', 'email', 'tel', 'profile_picture']);
+    }
+
+    private function resolveClassEnrolledStudents(Classes $class, array &$subjectEnrollmentCache = [])
+    {
+        if ($class->is_private) {
+            $student = $class->privateStudent;
+            if (!$student) {
+                return collect([]);
+            }
+
+            $privEnrollment = $class->relationLoaded('privateEnrollment')
+                ? $class->privateEnrollment
+                : $class->privateEnrollment()->first();
+
+            if ($privEnrollment) {
+                $isActivePrivate = $privEnrollment->status === 'active'
+                    && (!$privEnrollment->expires_at || $privEnrollment->expires_at->copy()->endOfDay()->gte(now()))
+                    && ((int) $privEnrollment->session_quota <= 0 || (int) $privEnrollment->sessions_completed < (int) $privEnrollment->session_quota);
+
+                return $isActivePrivate ? collect([$student]) : collect([]);
+            }
+
+            if (PrivateClassEnrollment::withTrashed()->where('class_id', $class->id)->exists()) {
+                return collect([]);
+            }
+
+            $hasActiveEnrollment = CoursesEnrollment::where('student_id', $student->id)
+                ->where(function ($q) {
+                    $this->activeEnrollmentFilter($q);
+                })
+                ->exists();
+
+            return $hasActiveEnrollment ? collect([$student]) : collect([]);
+        }
+
+        if (!$class->subject_id) {
+            return collect([]);
+        }
+
+        $cacheKey = $class->subject_id . ':' . strtolower(trim((string) $class->title));
+        if (!array_key_exists($cacheKey, $subjectEnrollmentCache)) {
+            $subjectEnrollmentCache[$cacheKey] = $this->getEnrolledStudentsForSubject($class->subject_id, $class->title);
+        }
+
+        return $subjectEnrollmentCache[$cacheKey];
     }
 
     /**
@@ -472,14 +562,7 @@ class ClassesController extends Controller
 
             $subjectEnrollmentCache = [];
             $classes->each(function ($class) use (&$subjectEnrollmentCache) {
-                if ($class->is_private) {
-                    $enrolledStudents = $class->privateStudent ? collect([$class->privateStudent]) : collect([]);
-                } else {
-                    if (!isset($subjectEnrollmentCache[$class->subject_id])) {
-                        $subjectEnrollmentCache[$class->subject_id] = $this->getEnrolledStudentsForSubject($class->subject_id, $class->title);
-                    }
-                    $enrolledStudents = $subjectEnrollmentCache[$class->subject_id];
-                }
+                $enrolledStudents = $this->resolveClassEnrolledStudents($class, $subjectEnrollmentCache);
                 $class->enrolled_students = $enrolledStudents;
                 $class->enrolled_count = $enrolledStudents->count();
 
@@ -500,6 +583,7 @@ class ClassesController extends Controller
                 'class.subject',
                 'class.staffs',
                 'class.privateStudent',
+                'class.privateEnrollment',
                 'attendances.student'
             ])
                 ->withCount(['views as views'])
@@ -2015,14 +2099,7 @@ class ClassesController extends Controller
 
             $subjectEnrollmentCache = [];
             $classes->each(function ($class) use (&$subjectEnrollmentCache) {
-                if ($class->is_private) {
-                    $enrolledStudents = $class->privateStudent ? collect([$class->privateStudent]) : collect([]);
-                } else {
-                    if (!isset($subjectEnrollmentCache[$class->subject_id])) {
-                        $subjectEnrollmentCache[$class->subject_id] = $this->getEnrolledStudentsForSubject($class->subject_id, $class->title);
-                    }
-                    $enrolledStudents = $subjectEnrollmentCache[$class->subject_id];
-                }
+                $enrolledStudents = $this->resolveClassEnrolledStudents($class, $subjectEnrollmentCache);
                 $class->enrolled_students = $enrolledStudents;
                 $class->enrolled_count = $enrolledStudents->count();
 
@@ -2042,6 +2119,8 @@ class ClassesController extends Controller
             $sessionQuery = ClassSession::with([
                 'class.subject',
                 'class.staffs',
+                'class.privateStudent',
+                'class.privateEnrollment',
                 'attendances.student'
             ])
                 ->withCount(['views as views'])
@@ -2693,26 +2772,22 @@ class ClassesController extends Controller
     private function formatStaffScheduleResponse($staff, $nextClass, $todayClasses, $weekSchedule, $upcomingSessions, $allSessions = null)
     {
         $isAdminOrStaff = $staff && in_array($staff->role, ['admin', 'advisor', 'tutor']);
+        $subjectEnrollmentCache = [];
 
-        $transformSession = function ($session) use ($staff, $isAdminOrStaff) {
+        $transformSession = function ($session) use ($staff, $isAdminOrStaff, &$subjectEnrollmentCache) {
             if (!$session)
                 return null;
 
+            $session->enrolled_students = collect([]);
+            $session->enrolled_count = 0;
+
             $class = $session->class;
             if ($class) {
-                if ($class->is_private && $class->privateStudent) {
-                    $enrolled = collect([$class->privateStudent]);
-                    $session->enrolled_students = $enrolled;
-                    $session->enrolled_count = 1;
-                    $class->enrolled_students = $enrolled;
-                    $class->enrolled_count = 1;
-                } elseif ($class->subject_id) {
-                    $enrolled = $this->getEnrolledStudentsForSubject($class->subject_id, $class->title);
-                    $session->enrolled_students = $enrolled;
-                    $session->enrolled_count = $enrolled->count();
-                    $class->enrolled_students = $enrolled;
-                    $class->enrolled_count = $enrolled->count();
-                }
+                $enrolled = $this->resolveClassEnrolledStudents($class, $subjectEnrollmentCache);
+                $session->enrolled_students = $enrolled;
+                $session->enrolled_count = $enrolled->count();
+                $class->enrolled_students = $enrolled;
+                $class->enrolled_count = $enrolled->count();
 
                 // Always prefer the encrypted join_url (which includes ?pwd=...) for joining sessions
                 $joinUrl = ($class->zoom_join_url) ?: ($session->class_link) ?: ($class->class_link);

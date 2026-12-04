@@ -145,6 +145,7 @@ Route::prefix('students')->middleware(['auth:sanctum', 'auth:student'])->group(f
     Route::get('/achievements', [StudentAchievementController::class, 'index']); // List active achievements and earned awards
     Route::get('/achievements/progress', [StudentAchievementController::class, 'progress']); // Get milestone, streak, time, and weekly progress
     Route::get('/leaderboard', [AdminDashboardAnalyticsController::class, 'leaderboard']); // Leaderboard
+    Route::get('/leaderboard/standings', [\App\Http\Controllers\StudentLeaderboardController::class, 'index']);
     Route::get('/leaderboard/students/{id}', [AdminDashboardAnalyticsController::class, 'studentLeaderboardDetail']); // Student Subject & Daily Leaderboard Detail
     Route::post('/zoom/signature', [ZoomController::class, 'generateSignature']);
     Route::post('/logout', [StudentController::class, 'logout']); // Logout Method

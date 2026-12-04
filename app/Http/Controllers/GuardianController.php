@@ -15,6 +15,7 @@ use App\Services\EmailVerificationService;
 use Illuminate\Support\Facades\RateLimiter;
 use App\Notifications\GuardianEmailVerificationNotification;
 use App\Services\BulkSMSService;
+use App\Support\PhoneNumber;
 
 class GuardianController extends Controller
 {
@@ -23,6 +24,10 @@ class GuardianController extends Controller
      */
     public function store(Request $request)
     {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+
         // 1. Validate input
         $validator = Validator::make($request->all(), [
             'email' => 'nullable|email|unique:students,email|required_without:tel',
@@ -31,7 +36,7 @@ class GuardianController extends Controller
                 'string',
                 'unique:students,tel',
                 'required_without:email',
-                'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                PhoneNumber::validationRule(),
             ],
             'password' => [
                 'required',
@@ -360,7 +365,7 @@ class GuardianController extends Controller
                 'string',
                 'exists:students,tel',
                 'required_without:email',
-                'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                PhoneNumber::validationRule(),
             ],
 
             'gender' => 'required|string|in:male,female,others',
@@ -658,6 +663,10 @@ class GuardianController extends Controller
      */
     public function registerWithBiodata(Request $request)
     {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+
         $validator = Validator::make($request->all(), [
 
             /*
@@ -673,7 +682,7 @@ class GuardianController extends Controller
                 'string',
                 'unique:guardians,tel',
                 'required_without:email',
-                'regex:/^(\+?[0-9]{8,15}|0[0-9]{9,11})$/',
+                PhoneNumber::validationRule(),
             ],
 
             'password' => [
