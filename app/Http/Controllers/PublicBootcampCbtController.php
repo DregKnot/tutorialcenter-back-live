@@ -467,6 +467,7 @@ class PublicBootcampCbtController extends Controller
             'id' => $attempt->id,
             'score' => $attempt->score,
             'total_questions' => $attempt->total_questions,
+            'answer_breakdown' => $attempt->answerBreakdown(),
             'time_taken_seconds' => $attempt->time_taken_seconds,
             'started_at' => $attempt->started_at?->toIso8601String(),
             'submitted_at' => $attempt->submitted_at?->toIso8601String(),

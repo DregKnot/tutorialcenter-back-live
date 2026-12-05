@@ -317,7 +317,7 @@ test('public CBT registers, prevents retakes, scopes record by subject_id, and s
         'is_active' => true,
     ]);
 
-    foreach (sampleQuestions(4) as $idx => $q) {
+    foreach (sampleQuestions(5) as $idx => $q) {
         BootcampCbtQuestion::create(array_merge($q, [
             'bootcamp_cbt_id' => $currentCbt->id,
             'order_index' => $idx + 1,
@@ -371,7 +371,7 @@ test('public CBT registers, prevents retakes, scopes record by subject_id, and s
             'bootcamp_cbt_id' => $currentCbt->id,
             'participant_id' => $other->id,
             'score' => 4,
-            'total_questions' => 4,
+            'total_questions' => 5,
             'time_taken_seconds' => 20 + $i * 10,
             'started_at' => now()->subMinutes(5),
             'submitted_at' => now()->subMinutes(4),
@@ -396,7 +396,7 @@ test('public CBT registers, prevents retakes, scopes record by subject_id, and s
     ])->assertOk();
 
     $questions = $startRes->json('data.questions');
-    expect($questions)->toHaveCount(4);
+    expect($questions)->toHaveCount(5);
     expect($questions[0])->not->toHaveKey('correct_option');
 
     $answers = [
@@ -413,7 +413,11 @@ test('public CBT registers, prevents retakes, scopes record by subject_id, and s
     ])->assertOk();
 
     $submitRes->assertJsonPath('data.attempt.score', 3)
-        ->assertJsonPath('data.attempt.total_questions', 4)
+        ->assertJsonPath('data.attempt.total_questions', 5)
+        ->assertJsonPath('data.attempt.answer_breakdown.correct', 3)
+        ->assertJsonPath('data.attempt.answer_breakdown.wrong', 1)
+        ->assertJsonPath('data.attempt.answer_breakdown.skipped', 1)
+        ->assertJsonMissingPath('data.leaderboard.top_three.0.answer_breakdown')
         ->assertJsonPath('data.record.this_week.score', 3)
         ->assertJsonPath('data.record.last_week.score', 14)
         ->assertJsonCount(3, 'data.leaderboard.top_three')
@@ -429,6 +433,15 @@ test('public CBT registers, prevents retakes, scopes record by subject_id, and s
 
     $admin = makeStaff('admin');
     $adminHeaders = staffHeaders($admin);
+
+    $this->withHeaders($adminHeaders)
+        ->getJson("/api/admin/bootcamp/cbts/{$currentCbt->id}")
+        ->assertOk()
+        ->assertJsonPath('data.attempts.0.answer_breakdown', null)
+        ->assertJsonPath('data.attempts.3.answer_breakdown.correct', 3)
+        ->assertJsonPath('data.attempts.3.answer_breakdown.wrong', 1)
+        ->assertJsonPath('data.attempts.3.answer_breakdown.skipped', 1)
+        ->assertJsonMissingPath('data.attempts.3.answers');
 
     $this->withHeaders($adminHeaders)
         ->getJson('/api/admin/bootcamp/participants?search=Chinedu')
@@ -683,4 +696,65 @@ test('tracks bootcamp class link joins vs rejoins accurately across phone and vi
 
     $this->getJson("/api/public/bootcamp/class/{$joinToken}")->assertNotFound();
     $this->getJson('/api/public/bootcamp/class/' . $regen->json('data.join_token'))->assertOk();
+});
+
+test('reports submitted results by subject to admin and COO but not support', function () {
+    $maths = makeSubject('Mathematics', 'JAMB');
+    $english = makeSubject('Use of English', 'JAMB');
+    $student = BootcampParticipant::create([
+        'full_name' => 'Fixture Student',
+        'phone_normalized' => '2348000000010',
+        'phone_raw' => '08000000010',
+        'pin_hash' => Hash::make('1234'),
+    ]);
+    $other = BootcampParticipant::create([
+        'full_name' => 'Other Fixture Student',
+        'phone_normalized' => '2348000000020',
+        'phone_raw' => '08000000020',
+        'pin_hash' => Hash::make('1234'),
+    ]);
+    foreach ([
+        [$maths->id, $student->id, 8, 9, 10, 240, true],
+        [$maths->id, $student->id, 1, 1, 2, 210, true],
+        [$english->id, $student->id, 16, 25, 30, 540, true],
+        [$english->id, $student->id, 10, 10, 10, 500, false],
+        [$english->id, $other->id, 10, 10, 10, 500, true],
+    ] as $i => [$subjectId, $studentId, $score, $answered, $total, $seconds, $submitted]) {
+        $cbt = BootcampCbt::create([
+            'title' => "Synthetic CBT {$i}",
+            'subject_id' => $subjectId,
+            'exam_date' => '2026-12-01',
+            'access_token' => "subject-perf-test-{$i}",
+            'duration_minutes' => 20,
+            'is_active' => true,
+        ]);
+        BootcampCbtAttempt::create([
+            'bootcamp_cbt_id' => $cbt->id,
+            'participant_id' => $studentId,
+            'answers' => array_fill(0, $answered, 'A'),
+            'score' => $score,
+            'total_questions' => $total,
+            'time_taken_seconds' => $seconds,
+            'started_at' => now(),
+            'submitted_at' => $submitted ? now() : null,
+        ]);
+    }
+
+    $url = "/api/admin/bootcamp/participants/{$student->id}/subject-performance";
+    $this->withHeaders(staffHeaders(makeStaff('csa')))->getJson($url)->assertForbidden();
+    foreach (['admin', 'coo'] as $role) {
+        app('auth')->forgetGuards();
+        $this->withHeaders(staffHeaders(makeStaff($role)))->getJson($url)->assertOk()
+            ->assertJsonCount(2, 'data.subjects')
+            ->assertJsonPath('data.subjects.0.key', "subject:{$maths->id}")
+            ->assertJsonPath('data.subjects.0.highest_score', true)
+            ->assertJsonPath('data.subjects.0.correct', 9)
+            ->assertJsonPath('data.subjects.0.time_taken_seconds', 450)
+            ->assertJsonPath('data.totals.correct', 25)
+            ->assertJsonPath('data.totals.wrong', 10)
+            ->assertJsonPath('data.totals.skipped', 7)
+            ->assertJsonPath('data.totals.time_taken_seconds', 990)
+            ->assertJsonMissingPath('data.subjects.0.answers')
+            ->assertJsonMissingPath('data.participant');
+    }
 });

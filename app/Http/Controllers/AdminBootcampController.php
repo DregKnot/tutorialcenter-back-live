@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\BootcampCbt;
 use App\Models\BootcampCbtAttempt;
+use App\Services\BootcampSubjectPerformance;
 use App\Models\BootcampCbtQuestion;
 use App\Models\BootcampClassJoin;
 use App\Models\BootcampParticipant;
@@ -399,6 +400,7 @@ class AdminBootcampController extends Controller
                     'phone' => $attempt->participant?->phone_raw ?? '',
                     'score' => $attempt->score,
                     'total_questions' => $attempt->total_questions,
+                    'answer_breakdown' => $attempt->answerBreakdown(),
                     'time_taken_seconds' => $attempt->time_taken_seconds,
                     'submitted_at' => $attempt->submitted_at?->toIso8601String(),
                 ];
@@ -609,6 +611,30 @@ class AdminBootcampController extends Controller
             'success' => true,
             'data' => $participants,
         ]);
+    }
+
+    /**
+     * Show a participant's completed Bootcamp tests grouped by subject.
+     */
+    public function participantSubjectPerformance(Request $request, int $id, BootcampSubjectPerformance $performance): JsonResponse
+    {
+        // The shared staff middleware also grants GET access to support/preview roles.
+        // Restrict this new student-level report before performing any lookup.
+        $staffUser = $request->user('staff') ?? $request->user();
+        $role = strtolower(trim((string) $staffUser?->role));
+        abort_unless(in_array($role, ['admin', 'coo'], true), 403);
+
+        $participant = BootcampParticipant::query()->select('id')->findOrFail($id);
+        $attempts = $participant->attempts()
+            ->select(['id', 'bootcamp_cbt_id', 'score', 'total_questions', 'answers', 'time_taken_seconds', 'submitted_at'])
+            ->with(['cbt:id,title,subject_id,subject_track', 'cbt.subject.courses'])
+            ->whereNotNull('submitted_at')
+            ->get();
+
+        return response()->json([
+            'success' => true,
+            'data' => $performance->summarize($attempts),
+        ])->header('Cache-Control', 'private, no-store');
     }
 
     /**

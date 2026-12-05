@@ -748,6 +748,8 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
         Route::delete('/cbts/{id}', [AdminBootcampController::class, 'destroy']);
         Route::post('/upload-image', [AdminBootcampController::class, 'uploadImage']);
         Route::get('/participants', [AdminBootcampController::class, 'participants']);
+        Route::get('/participants/{id}/subject-performance', [AdminBootcampController::class, 'participantSubjectPerformance'])
+            ->whereNumber('id');
         Route::post('/participants/{id}/reset-pin', [AdminBootcampController::class, 'resetParticipantPin']);
     });
 });
