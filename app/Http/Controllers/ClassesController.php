@@ -21,12 +21,66 @@ use App\Models\PrivateClassEnrollment;
 use App\Models\Payment;
 use Illuminate\Support\Str;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use App\Services\StaffNotificationService;
 
 class ClassesController extends Controller
 {
+
+    /**
+     * Store class assignments without deleting their audit rows. Restoring a
+     * prior assignment must reuse its (class_id, staff_id) unique row.
+     * Call while holding the class row lock in the surrounding transaction.
+     */
+    private function syncTeachingStaff(Classes $class, array $staffData, bool $replace = false): array
+    {
+        $rows = DB::table('class_staff')->where('class_id', $class->id);
+        $existing = (clone $rows)->get()->keyBy('staff_id');
+        $newStaffIds = [];
+        $changed = false;
+        $now = now();
+
+        if ($replace) {
+            $toRemove = (clone $rows)->whereNull('deleted_at');
+            if ($staffData !== []) {
+                $toRemove->whereNotIn('staff_id', array_keys($staffData));
+            }
+            $changed = $toRemove->update(['deleted_at' => $now, 'updated_at' => $now]) > 0;
+        }
+
+        foreach ($staffData as $staffId => $assignment) {
+            $prior = $existing->get($staffId);
+            if (!$prior) {
+                DB::table('class_staff')->insert([
+                    'class_id' => $class->id,
+                    'staff_id' => $staffId,
+                    'role' => $assignment['role'],
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+                $newStaffIds[] = $staffId;
+                $changed = true;
+            } elseif ($prior->deleted_at !== null || $prior->role !== $assignment['role']) {
+                (clone $rows)->where('staff_id', $staffId)->update([
+                    'role' => $assignment['role'],
+                    'deleted_at' => null,
+                    'updated_at' => $now,
+                ]);
+                if ($prior->deleted_at !== null) {
+                    $newStaffIds[] = $staffId;
+                }
+                $changed = true;
+            }
+        }
+
+        if ($changed) {
+            $class->touch();
+        }
+
+        return $newStaffIds;
+    }
 
     private function activeEnrollmentFilter($query, ?array $courseIds = null): void
     {
@@ -171,7 +225,7 @@ class ClassesController extends Controller
     public function store(Request $request, ZoomService $zoomService)
     {
         $staffUser = $request->user() ?: auth('staff')->user();
-        if ($staffUser && !in_array(strtolower($staffUser->role), ['admin', 'superadmin', 'coo'])) {
+        if (!$staffUser || !in_array(strtolower($staffUser->role), ['admin', 'superadmin', 'coo'], true)) {
             return response()->json([
                 'success' => false,
                 'message' => 'Unauthorized. Only administrators and COOs can schedule masterclasses.'
@@ -181,6 +235,7 @@ class ClassesController extends Controller
         $isPrivate = $request->boolean('is_private');
 
         $validator = Validator::make($request->all(), [
+            'creation_request_id' => $isPrivate ? 'nullable|uuid' : 'required|uuid',
             'subject_id' => 'required|exists:subjects,id',
             'is_o_levels' => 'nullable|boolean',
             'all_subject_ids' => 'nullable|array',
@@ -205,9 +260,9 @@ class ClassesController extends Controller
 
             'schedules' => 'required|array|min:1',
             'schedules.*.day_of_week' => 'required_with:schedules|string|in:sunday,monday,tuesday,wednesday,thursday,friday,saturday',
-            'schedules.*.start_time' => 'required_with:schedules',
+            'schedules.*.start_time' => $isPrivate ? 'required_with:schedules' : 'required_with:schedules|date_format:H:i,H:i:s',
             'schedules.*.duration_minutes' => 'nullable|integer|min:1',
-            'schedules.*.end_time' => 'nullable',
+            'schedules.*.end_time' => $isPrivate ? 'nullable' : 'nullable|date_format:H:i,H:i:s',
         ]);
 
         if ($validator->fails()) {
@@ -218,10 +273,67 @@ class ClassesController extends Controller
             ], 422);
         }
 
+        if (!$isPrivate) {
+            $slots = [];
+            foreach ($request->schedules as $row) {
+                $start = Carbon::parse($row['start_time']);
+                $end = !empty($row['end_time']) ? Carbon::parse($row['end_time'])
+                    : $start->copy()->addMinutes($row['duration_minutes'] ?? 60);
+                $key = $row['day_of_week'].'|'.$start->format('H:i');
+                if (isset($slots[$key]) || $start >= $end || $start->toDateString() !== $end->toDateString()) {
+                    return response()->json(['message' => 'Each weekly slot must have a distinct start and end later on the same day.'], 422);
+                }
+                $slots[$key] = true;
+            }
+        }
+
+        // The shared database cache already exists. Use a short-lived submission
+        // receipt on that same connection, without creating or altering tables.
+        $cache = $receiptKey = $hash = null;
+        $zoomAttempted = false;
+        if (!$isPrivate) {
+            $connection = config('cache.stores.database.connection') ?: config('database.default');
+            if (config('cache.stores.database.driver') !== 'database' || $connection !== config('database.default')) {
+                return response()->json(['message' => 'Public scheduling needs the existing database cache on the application database.'], 503);
+            }
+            $cache = Cache::store('database');
+            $receiptKey = 'tc:master-class:create:'.$staffUser->getKey().':'.strtolower($request->creation_request_id);
+            $payload = $validator->validated();
+            unset($payload['creation_request_id']);
+            ksort($payload);
+            $hash = hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR));
+            try {
+                $inserted = $cache->add($receiptKey, ['hash' => $hash, 'class_id' => null], now()->addDays(7));
+                $existing = $inserted ? null : $cache->get($receiptKey);
+            } catch (\Throwable $e) {
+                report($e);
+                return response()->json(['message' => 'Public scheduling is temporarily unavailable: the existing database cache could not be reached.'], 503);
+            }
+            if (!$inserted) {
+                if (!$existing) {
+                    return response()->json(['message' => 'Submission state could not be confirmed. Check the class list before starting a new request.'], 409);
+                }
+                if (!hash_equals((string) ($existing['hash'] ?? ''), $hash)) {
+                    return response()->json(['message' => 'This submission ID is already in use for different class information.'], 409);
+                }
+                if (empty($existing['class_id'])) {
+                    return response()->json(['message' => 'This submission is still processing or needs reconciliation. Check the class list before submitting a new request.'], 409);
+                }
+                $saved = Classes::withTrashed()->with(['subject', 'staffs', 'schedules.sessions'])->find($existing['class_id']);
+                if (!$saved || $saved->trashed()) {
+                    return response()->json(['message' => 'The class from this submission is no longer available.'], 409);
+                }
+                return response()->json([
+                    'success' => true, 'message' => 'Class already created',
+                    'sessions_created' => $existing['sessions_created'] ?? 0, 'class' => $saved,
+                ], 200);
+            }
+        }
+
         DB::beginTransaction();
 
         try {
-            // Serialize creation/assignment retries for the same subject.
+            // Coordinate subject changes and private-class assignment writes.
             Subject::whereKey($request->subject_id)->lockForUpdate()->firstOrFail();
             $newStaffIds = [];
 
@@ -287,6 +399,7 @@ class ClassesController extends Controller
                     $subject = Subject::find($request->subject_id);
                     $topic = ($subject ? $subject->name : 'Class') . ': ' . $title;
 
+                    $zoomAttempted = true;
                     $zoomMeeting = $zoomService->createMeeting($topic);
 
                     $zoomMeetingId = (string) ($zoomMeeting['id'] ?? '');
@@ -304,7 +417,7 @@ class ClassesController extends Controller
 
             /*
             |--------------------------------------------------------------------------
-            | 3. Prevent Duplicate Class or Create
+            | 3. Create public class; preserve private enrollment matching
             |--------------------------------------------------------------------------
             */
             $privateStudentId = $isPrivate ? (int) $request->input('private_student_id') : null;
@@ -317,7 +430,7 @@ class ClassesController extends Controller
                 $classQuery->where('private_student_id', $privateStudentId);
             }
 
-            $class = $classQuery->first();
+            $class = $isPrivate ? $classQuery->lockForUpdate()->first() : null;
 
             if (!$class) {
                 $class = Classes::create([
@@ -363,8 +476,7 @@ class ClassesController extends Controller
                     }
                 }
                 if (!empty($staffData)) {
-                    $assignmentChanges = $class->staffs()->syncWithoutDetaching($staffData);
-                    $newStaffIds = $assignmentChanges['attached'];
+                    $newStaffIds = $this->syncTeachingStaff($class, $staffData);
                 }
             }
 
@@ -511,10 +623,14 @@ class ClassesController extends Controller
             }
 
             $class->load(['subject', 'staffs', 'schedules.sessions']);
+            if ($cache && !$cache->put($receiptKey, ['hash' => $hash, 'class_id' => $class->id, 'sessions_created' => $sessionsCreated], now()->addDays(7))) {
+                throw new \RuntimeException('Could not save the class submission receipt.');
+            }
             DB::commit();
 
         } catch (\Throwable $e) {
             DB::rollBack();
+            if ($cache && !$zoomAttempted) $cache->forget($receiptKey);
 
             return response()->json([
                 'success' => false,
@@ -548,17 +664,27 @@ class ClassesController extends Controller
         try {
             $staff = $request->user() ?: auth('staff')->user();
 
-            $classes = Classes::with([
-                'subject.courses',
+            $isClassRegistry = $request->input('view') === 'registry'
+                && in_array(strtolower((string) $staff?->role), ['admin', 'superadmin', 'coo'], true);
+
+            $classesQuery = Classes::with([
+                'subject' => fn($q) => $isClassRegistry
+                    ? $q->withTrashed()->with('courses')
+                    : $q->with('courses'),
                 'staffs',
                 'privateStudent',
                 'privateEnrollment',
                 'schedules.sessions' => fn($q) => $q->withCount(['views as views']),
                 'schedules.sessions.attendances.student',
-            ])
-                ->whereHas('subject', fn($q) => $q->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled']))
-                ->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled'])
-                ->get();
+            ]);
+            // The management registry includes non-deleted inactive classes and retired
+            // subjects. Keep this wider inventory out of advisor/live schedule queries.
+            if (!$isClassRegistry) {
+                $classesQuery
+                    ->whereHas('subject', fn($q) => $q->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled']))
+                    ->whereIn('status', ['active', 'proposed', 'rescheduled', 'cancelled']);
+            }
+            $classes = $classesQuery->get();
 
             $subjectEnrollmentCache = [];
             $classes->each(function ($class) use (&$subjectEnrollmentCache) {
@@ -577,6 +703,13 @@ class ClassesController extends Controller
                     }
                 }
             });
+
+            if ($isClassRegistry) {
+                return response()->json([
+                    'classes' => $classes,
+                    'class_count' => $classes->count(),
+                ]);
+            }
 
             // Base Session Query for timeline views
             $sessionQuery = ClassSession::with([
@@ -1714,7 +1847,7 @@ class ClassesController extends Controller
     public function update(Request $request, $id, ZoomService $zoomService)
     {
         $staffUser = $request->user() ?: auth('staff')->user();
-        if ($staffUser && !in_array(strtolower($staffUser->role), ['admin', 'superadmin', 'coo'])) {
+        if (!$staffUser || !in_array(strtolower($staffUser->role), ['admin', 'superadmin', 'coo'], true)) {
             return response()->json([
                 'success' => false,
                 'message' => 'Unauthorized. Only administrators and COOs can update masterclasses.'
@@ -1727,12 +1860,17 @@ class ClassesController extends Controller
             'description' => 'nullable|string',
             'status' => 'nullable|in:active,inactive,proposed,rescheduled,cancelled,canceled',
 
-            'staffs' => 'nullable|array',
-            'staffs.*.staff_id' => 'required_with:staffs|exists:staffs,id',
-            'staffs.*.role' => 'nullable|string|max:100',
+            'staffs' => 'sometimes|array',
+            'staffs.*.staff_id' => 'required_with:staffs|distinct|exists:staffs,id',
+            'staffs.*.role' => 'nullable|in:lead,assistant',
 
             'start_date' => 'nullable|date',
             'end_date' => 'nullable|date',
+            'replace_schedule_ids' => 'sometimes|array',
+            'replace_schedule_ids.*' => 'integer|distinct',
+            'expected_schedule_period' => 'sometimes|array:start_date,end_date',
+            'expected_schedule_period.start_date' => 'nullable|date_format:Y-m-d',
+            'expected_schedule_period.end_date' => 'nullable|date_format:Y-m-d',
 
             'class_link' => 'nullable|url',
 
@@ -1758,8 +1896,14 @@ class ClassesController extends Controller
         DB::beginTransaction();
 
         try {
-            $class = Classes::with(['staffs', 'schedules.sessions'])->findOrFail($id);
+            $class = Classes::with(['staffs', 'schedules.sessions'])->lockForUpdate()->findOrFail($id);
 
+            $scheduleChanged = $request->hasAny(['schedules', 'start_date', 'end_date']);
+            $wasPrivate = (bool) $class->is_private;
+            $publicScheduleChanged = !$wasPrivate && $scheduleChanged;
+            if ($publicScheduleChanged && $request->boolean('is_private')) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['schedules' => ['Change class type separately from its schedule.']]);
+            }
             $updateData = [];
             if ($request->has('subject_id') && !empty($request->subject_id)) {
                 $updateData['subject_id'] = $request->subject_id;
@@ -1779,8 +1923,10 @@ class ClassesController extends Controller
                 if (in_array($statusVal, ['proposed', 'rescheduled', 'cancelled'])) {
                     \App\Models\ClassSession::where('class_id', $class->id)
                         ->whereDate('session_date', '>=', today()->toDateString())
+                        ->whereNull('started_at')
+                        ->whereNull('recording_link')
                         ->whereDoesntHave('attendances')
-                        ->where('status', '!=', 'recorded')
+                        ->whereIn('status', ['scheduled', 'proposed', 'rescheduled', 'cancelled'])
                         ->update(['status' => $statusVal]);
                 } elseif ($statusVal === 'active' && in_array($class->status, ['proposed', 'rescheduled', 'cancelled'])) {
                     \App\Models\ClassSession::where('class_id', $class->id)
@@ -1820,21 +1966,16 @@ class ClassesController extends Controller
                 $class->update($updateData);
             }
 
-            // Sync assigned staff (only if non-empty staffs list is provided, preserving existing staff otherwise)
-            if ($request->has('staffs') && is_array($request->staffs) && count($request->staffs) > 0) {
+            // Omitted = leave assignments alone; [] = deliberately clear all.
+            if ($request->has('staffs')) {
                 $staffData = [];
-                foreach ($request->staffs as $staff) {
-                    if (!empty($staff['staff_id'])) {
-                        $staffData[$staff['staff_id']] = [
-                            'role' => $staff['role'] ?? 'tutor'
-                        ];
-                    }
+                foreach ($request->input('staffs', []) as $staff) {
+                    $staffData[(int) $staff['staff_id']] = ['role' => $staff['role'] ?? 'lead'];
                 }
-                if (!empty($staffData)) {
-                    $class->staffs()->sync($staffData);
-                }
+                $this->syncTeachingStaff($class, $staffData, replace: true);
             }
 
+            $scheduleChanged = $request->has('schedules') && is_array($request->schedules) && count($request->schedules) > 0;
             $startDate = $request->filled('start_date')
                 ? Carbon::parse($request->start_date)->startOfDay()
                 : Carbon::parse($class->schedules->min('start_date') ?? now())->startOfDay();
@@ -1844,14 +1985,27 @@ class ClassesController extends Controller
                 : Carbon::parse($class->schedules->max('end_date') ?? now()->addMonths(1))->endOfDay();
 
             // If schedules or dates are provided, alter future sessions while preserving past attendance
-            if ($request->has('schedules') && is_array($request->schedules) && count($request->schedules) > 0) {
+            if ($publicScheduleChanged) {
+                $this->replacePublicSchedulePeriod($class, $request);
+            } elseif ($wasPrivate && $scheduleChanged) {
                 $todayStr = today()->toDateString();
+                $nowTime = now()->format('H:i:s');
 
-                // Delete future scheduled sessions that do not have attendance recorded
+                // Do not regenerate a session already started, concluded, or recorded.
                 ClassSession::where('class_id', $class->id)
-                    ->whereDate('session_date', '>=', $todayStr)
+                    ->where(fn($q) => $q->whereDate('session_date', '>', $todayStr)
+                        ->orWhere(fn($today) => $today->whereDate('session_date', $todayStr)->where('starts_at', '>', $nowTime)))
+                    ->whereNull('started_at')
+                    ->whereNull('recording_link')
+                    ->whereIn('status', ['scheduled', 'proposed', 'rescheduled'])
                     ->whereDoesntHave('attendances')
                     ->delete();
+                $sessionStatus = match ($updateData['status'] ?? $class->status) {
+                    'cancelled', 'canceled', 'inactive' => 'cancelled',
+                    'proposed' => 'proposed',
+                    'rescheduled' => 'rescheduled',
+                    default => 'scheduled',
+                };
 
                 $classLink = $request->class_link ?? $class->zoom_join_url ?? $class->class_link;
                 $activeScheduleIds = [];
@@ -1914,6 +2068,18 @@ class ClassesController extends Controller
                                 ->whereDate('session_date', $sessionDateStr)
                                 ->first();
 
+                            $startsInFuture = $sessionDateStr > $todayStr
+                                || ($sessionDateStr === $todayStr && substr($startTime, 0, 5) > substr($nowTime, 0, 5));
+                            if (!$startsInFuture || ($session && (
+                                $session->started_at || $session->recording_link
+                                || in_array($session->status, ['completed', 'recorded', 'live', 'started', 'ongoing'], true)
+                                || $session->attendances()->exists()
+                                || ($session->status === 'cancelled' && !$session->trashed())
+                            ))) {
+                                $current->addWeek();
+                                continue;
+                            }
+
                             if (!$session) {
                                 ClassSession::create([
                                     'class_id' => $class->id,
@@ -1922,7 +2088,7 @@ class ClassesController extends Controller
                                     'starts_at' => $startTime,
                                     'ends_at' => $endTime,
                                     'class_link' => $classLink,
-                                    'status' => 'scheduled'
+                                    'status' => $sessionStatus
                                 ]);
                             } else {
                                 if ($session->trashed()) {
@@ -1932,7 +2098,7 @@ class ClassesController extends Controller
                                     'starts_at' => $startTime,
                                     'ends_at' => $endTime,
                                     'class_link' => $classLink,
-                                    'status' => 'scheduled'
+                                    'status' => $sessionStatus
                                 ]);
                             }
                         }
@@ -1946,27 +2112,42 @@ class ClassesController extends Controller
                         ->whereNotIn('id', $activeScheduleIds)
                         ->delete();
                 }
+                $class->touch();
             }
 
             $refreshedClass = $class->fresh();
             if ($refreshedClass->is_private && $refreshedClass->private_student_id) {
-                $student = Student::find($refreshedClass->private_student_id);
-                if ($student) {
+                $student = Student::findOrFail($refreshedClass->private_student_id);
+                $enrollment = PrivateClassEnrollment::where('class_id', $refreshedClass->id)
+                    ->where('student_id', $student->id)->first();
+                $paymentMethod = $request->input('payment_method', $enrollment?->payment_method ?? 'bank_transfer');
+                $isFreeGrant = $paymentMethod === 'free_grant';
+                $amountPaid = $isFreeGrant ? 0 : (float) $request->input('amount_paid', $enrollment?->amount_paid ?? 0);
+                $paymentChanged = $enrollment
+                    ? (($request->filled('payment_method') && $paymentMethod !== $enrollment->payment_method)
+                        || ($request->filled('amount_paid') && $amountPaid !== (float) $enrollment->amount_paid))
+                    : ($request->filled('amount_paid') || $isFreeGrant);
+                // Assignment-only edits must not create an enrollment, refresh a
+                // receipt, reopen a cancelled enrollment or reset monthly counters.
+                $enrollmentUpdates = [];
+                if ($scheduleChanged && $enrollment) {
+                    $enrollmentUpdates = [
+                        'starts_at' => $startDate->toDateString(),
+                        'expires_at' => $endDate->toDateString(),
+                        'session_quota' => ClassSession::where('class_id', $refreshedClass->id)->count() ?: 4,
+                    ];
+                }
+                if ($paymentChanged) {
                     $courseEnrollment = $student->courseEnrollments()->where('status', 'active')->latest()->first()
                         ?: $student->courseEnrollments()->latest()->first();
-
-                    $paymentMethod = $request->input('payment_method', 'bank_transfer');
-                    $isFreeGrant = $paymentMethod === 'free_grant';
-                    $amountPaid = $isFreeGrant ? 0 : (float) $request->input('amount_paid', 0);
                     $paymentRef = ($isFreeGrant ? 'FREE-GRANT-' : 'TC-PRIV-') . now()->format('Ymd') . '-' . strtoupper(Str::random(6));
-
                     if ($request->filled('amount_paid') || $isFreeGrant) {
                         Payment::create([
                             'student_id' => $student->id,
                             'course_enrollment_id' => $courseEnrollment?->id,
                             'amount' => $amountPaid,
                             'currency' => 'NGN',
-                            'payment_method' => in_array($paymentMethod, ['card', 'bank_transfer', 'ussd', 'wallet', 'manual', 'pos', 'free_grant']) ? $paymentMethod : 'bank_transfer',
+                            'payment_method' => $paymentMethod,
                             'gateway' => $isFreeGrant ? 'free_grant' : 'admin_private',
                             'gateway_reference' => $paymentRef,
                             'status' => 'successful',
@@ -1974,27 +2155,27 @@ class ClassesController extends Controller
                             'description' => ($isFreeGrant ? 'Free Grant: ' : 'Private Masterclass: ') . $refreshedClass->title,
                         ]);
                     }
-
-                    $totalSessionsCount = ClassSession::where('class_id', $refreshedClass->id)->count();
-
-                    PrivateClassEnrollment::updateOrCreate(
-                        [
-                            'class_id' => $refreshedClass->id,
-                            'student_id' => $student->id,
-                        ],
-                        [
-                            'course_enrollment_id' => $courseEnrollment?->id,
-                            'amount_paid' => $amountPaid ?: 0,
-                            'currency' => 'NGN',
-                            'payment_reference' => $paymentRef,
-                            'payment_method' => $paymentMethod,
-                            'session_quota' => $totalSessionsCount ?: 4,
-                            'sessions_completed' => 0,
+                    $enrollmentUpdates += [
+                        'course_enrollment_id' => $courseEnrollment?->id,
+                        'amount_paid' => $amountPaid,
+                        'currency' => 'NGN',
+                        'payment_reference' => $paymentRef,
+                        'payment_method' => $paymentMethod,
+                    ];
+                    if (!$enrollment) {
+                        $enrollmentUpdates += [
                             'starts_at' => $startDate->toDateString(),
                             'expires_at' => $endDate->toDateString(),
+                            'session_quota' => ClassSession::where('class_id', $refreshedClass->id)->count() ?: 4,
                             'status' => 'active',
                             'notes' => $request->input('notes'),
-                        ]
+                        ];
+                    }
+                }
+                if ($enrollmentUpdates !== []) {
+                    PrivateClassEnrollment::updateOrCreate(
+                        ['class_id' => $refreshedClass->id, 'student_id' => $student->id],
+                        $enrollmentUpdates
                     );
                 }
             } else {
@@ -2014,6 +2195,9 @@ class ClassesController extends Controller
                 ])
             ], 200);
 
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            DB::rollBack();
+            return response()->json(['message' => $e->getMessage(), 'errors' => $e->errors()], 422);
         } catch (\Throwable $e) {
             DB::rollBack();
             return response()->json([
@@ -2022,6 +2206,145 @@ class ClassesController extends Controller
                 'error' => $e->getMessage()
             ], 500);
         }
+    }
+
+    /** Change dates on existing slots, preserving session IDs and the original unique index. */
+    private function replacePublicSchedulePeriod(Classes $class, Request $request): void
+    {
+        $invalid = fn (string $message) => throw \Illuminate\Validation\ValidationException::withMessages([
+            'schedules' => [$message],
+        ]);
+
+        if (!$request->has('replace_schedule_ids') || !$request->filled('start_date') || !$request->filled('end_date') || !$request->filled('schedules')) {
+            $invalid('Refresh and reopen Edit class before changing its schedule.');
+        }
+        $all = $class->schedules()->withTrashed()->lockForUpdate()->get();
+        $active = $all->filter(fn ($row) => !$row->trashed());
+        $ids = collect($request->input('replace_schedule_ids'))->map(fn ($id) => (int) $id)->sort()->values();
+        $selected = $active->whereIn('id', $ids)->values();
+        if ($selected->count() !== $ids->count() || ($ids->isEmpty() && $active->isNotEmpty())) {
+            $invalid('This schedule changed. Reopen Edit class before saving.');
+        }
+
+        if ($selected->isNotEmpty()) {
+            $first = $selected->first();
+            $period = $active->filter(fn ($row) => $row->getRawOriginal('start_date') === $first->getRawOriginal('start_date')
+                && $row->getRawOriginal('end_date') === $first->getRawOriginal('end_date'))->pluck('id')->map(fn ($id) => (int) $id)->sort()->values();
+            $expected = $request->input('expected_schedule_period');
+            if ($period->all() !== $ids->all() || !is_array($expected)
+                || !array_key_exists('start_date', $expected) || !array_key_exists('end_date', $expected)
+                || $expected['start_date'] !== $first->start_date?->toDateString()
+                || $expected['end_date'] !== $first->end_date?->toDateString()) {
+                $invalid('This schedule changed. Reopen Edit class before saving.');
+            }
+            if (DB::table('bootcamp_schedules')->whereIn('class_schedule_id', $ids)->exists()) {
+                $invalid('This schedule is linked to a Bootcamp. Change it through Bootcamp Management.');
+            }
+        }
+
+        $now = Carbon::now('Africa/Lagos');
+        $today = $now->toDateString();
+        $from = Carbon::parse($request->start_date, 'Africa/Lagos')->startOfDay();
+        $to = Carbon::parse($request->end_date, 'Africa/Lagos')->startOfDay();
+        if ($to->lt($from) || $to->lt($now->copy()->startOfDay()) || $from->diffInDays($to) > 366) {
+            $invalid('Choose a date range of up to one year that ends today or later.');
+        }
+
+        $status = match ($class->status) {
+            'cancelled', 'canceled', 'inactive' => 'cancelled',
+            'proposed' => 'proposed',
+            'rescheduled' => 'rescheduled',
+            default => 'scheduled',
+        };
+
+        $periodLink = $request->filled('class_link') ? $request->input('class_link')
+            : (ClassSession::where('class_id', $class->id)->whereIn('class_schedule_id', $ids)
+                ->whereNotNull('class_link')->orderByDesc('session_date')->orderByDesc('id')->first()?->class_link
+                ?: $class->zoom_join_url ?: $class->class_link);
+
+        $pending = ClassSession::where('class_id', $class->id)->whereIn('class_schedule_id', $ids)
+            ->where(fn ($q) => $q->whereDate('session_date', '>', $today)
+                ->orWhere(fn ($q) => $q->whereDate('session_date', $today)->where('starts_at', '>', $now->format('H:i:s'))))
+            ->whereNull('started_at')->whereNull('recording_link')
+            ->whereIn('status', ['scheduled', 'rescheduled', 'proposed'])
+            ->whereDoesntHave('attendances')->lockForUpdate()->get()->keyBy('id');
+        $rows = [];
+        $wanted = [];
+
+        foreach ($request->schedules as $row) {
+            $day = strtolower(trim($row['day_of_week']));
+            $start = Carbon::parse($row['start_time'])->format('H:i:s');
+            $end = !empty($row['end_time']) ? Carbon::parse($row['end_time'])->format('H:i:s')
+                : Carbon::parse($start)->addMinutes($row['duration_minutes'] ?? 60)->format('H:i:s');
+            $slot = "$day|$start|$end";
+            if (isset($rows[$slot]) || $start >= $end) $invalid('Each weekly slot must be distinct and end after it starts.');
+            $candidate = $all->first(fn ($r) => $r->day_of_week === $day
+                && Carbon::parse($r->start_time)->format('H:i:s') === $start
+                && Carbon::parse($r->end_time)->format('H:i:s') === $end);
+            if ($candidate && !$candidate->trashed() && !$ids->contains((int) $candidate->id)) {
+                $invalid('Another schedule period already owns this weekly slot. Edit that period or schedule a new class.');
+            }
+            if ($candidate?->trashed() && DB::table('bootcamp_schedules')->where('class_schedule_id', $candidate->id)->exists()) {
+                $invalid('This weekly slot is linked to a Bootcamp.');
+            }
+
+            $schedule = $candidate ?? new ClassSchedule(['class_id' => $class->id, 'day_of_week' => $day, 'start_time' => $start, 'end_time' => $end]);
+            if ($schedule->trashed()) $schedule->restore();
+            $schedule->fill(['start_date' => $from->toDateString(), 'end_date' => $to->toDateString()])->save();
+            $rows[$slot] = $schedule->id;
+
+            $date = $from->gt($now->copy()->startOfDay()) ? $from->copy() : $now->copy()->startOfDay();
+            if (strtolower($date->format('l')) !== $day) $date->next($day);
+            for (; $date->lte($to); $date->addWeek()) {
+                $dateStr = $date->toDateString();
+                if (($dateStr === $today && $start <= $now->format('H:i:s')) || Holiday::whereDate('holiday_date', $dateStr)->exists()) continue;
+                $wanted[] = ['class_schedule_id' => $schedule->id, 'session_date' => $dateStr, 'starts_at' => $start, 'ends_at' => $end];
+            }
+        }
+
+        $keep = [];
+        foreach ($wanted as $occurrence) {
+            $current = $pending->first(fn ($s) => (int) $s->class_schedule_id === $occurrence['class_schedule_id']
+                && $s->session_date->toDateString() === $occurrence['session_date']);
+            if ($current) $keep[$current->id] = true;
+        }
+        foreach ($pending as $id => $session) {
+            if (!isset($keep[$id])) $session->delete();
+        }
+        foreach ($selected as $schedule) {
+            if (!in_array($schedule->id, $rows, true)) $schedule->delete();
+        }
+
+        foreach ($wanted as $occurrence) {
+            $same = ClassSession::withTrashed()->where('class_id', $class->id)
+                ->where('class_schedule_id', $occurrence['class_schedule_id'])
+                ->whereDate('session_date', $occurrence['session_date'])->lockForUpdate()->first();
+
+            // A kept future occurrence retains its ID. Never mutate a started,
+            // attended, recorded, or deliberately cancelled occurrence.
+            if ($same && !$same->trashed() && !isset($keep[$same->id])) continue;
+            $overlap = ClassSession::where('class_id', $class->id)->whereDate('session_date', $occurrence['session_date'])
+                ->where('starts_at', '<', $occurrence['ends_at'])->where('ends_at', '>', $occurrence['starts_at'])
+                ->when($same, fn ($q) => $q->where('id', '!=', $same->id))->exists();
+            if ($overlap) $invalid('The new time overlaps another session. Choose a different time or date range.');
+            if ($same) {
+                if ($same->trashed() && ($same->started_at || $same->recording_link || $same->attendances()->exists()
+                    || !in_array($same->status, ['scheduled', 'rescheduled', 'proposed'], true))) {
+                    $invalid('This date already has a historical session. Choose a different slot.');
+                }
+                if ($same->trashed()) {
+                    $same->status = $status;
+                    $same->restore();
+                }
+                if ($request->filled('class_link')) {
+                    $same->class_link = $periodLink;
+                    $same->save();
+                }
+            } else {
+                ClassSession::create($occurrence + ['class_id' => $class->id, 'class_link' => $periodLink, 'status' => $status]);
+            }
+        }
+        $class->touch();
     }
 
     /**
@@ -2147,20 +2470,11 @@ class ClassesController extends Controller
                                 });
                         });
                 })
-                ->whereNotIn('status', ['completed', 'cancelled', 'proposed'])
+                ->whereNotIn('status', ['completed', 'recorded', 'cancelled', 'canceled', 'proposed'])
+                ->whereHas('class', fn($q) => $q->whereIn('status', ['active', 'rescheduled']))
                 ->orderBy('session_date', 'asc')
                 ->orderBy('starts_at', 'asc')
                 ->first();
-
-            // Fallback if no upcoming session found today or future
-            if (!$nextClass) {
-                $nextClass = (clone $sessionQuery)
-                    ->whereDate('session_date', '>=', $todayDate)
-                    ->whereNotIn('status', ['cancelled', 'proposed'])
-                    ->orderBy('session_date', 'asc')
-                    ->orderBy('starts_at', 'asc')
-                    ->first();
-            }
 
             $todayClasses = (clone $sessionQuery)
                 ->whereDate('session_date', today())
@@ -2236,7 +2550,13 @@ class ClassesController extends Controller
      **/
     public function advisorClassesSchedule(Request $request)
     {
-        return $this->allClassesSchedule($request);
+        $response = $this->allClassesSchedule($request);
+        if ($response->isSuccessful()) {
+            $staff = $request->user() ?: auth('staff')->user();
+            $response->setData(array_merge($response->getData(true), ['agenda_staff_id' => $staff?->id]));
+        }
+
+        return $response;
     }
 
     /**
@@ -2799,13 +3119,15 @@ class ClassesController extends Controller
                 $classStatus = strtolower(trim($class->status ?? ''));
                 $sessStatus = strtolower(trim($session->status ?? ''));
 
-                if (in_array($classStatus, ['proposed', 'rescheduled', 'cancelled', 'canceled']) && $sessStatus !== 'recorded') {
+                if (in_array($classStatus, ['proposed', 'rescheduled', 'cancelled', 'canceled'], true)
+                    && !in_array($sessStatus, ['completed', 'recorded', 'cancelled', 'canceled'], true)) {
                     $session->status = ($classStatus === 'canceled') ? 'cancelled' : $classStatus;
                 }
 
-                $session->is_proposed = (strtolower($session->status) === 'proposed' || $classStatus === 'proposed');
-                $session->is_cancelled = (in_array(strtolower($session->status), ['cancelled', 'canceled']) || in_array($classStatus, ['cancelled', 'canceled']));
-                $session->is_rescheduled = (strtolower($session->status) === 'rescheduled' || $classStatus === 'rescheduled');
+                $status = strtolower((string) $session->status);
+                $session->is_proposed = $status === 'proposed';
+                $session->is_cancelled = in_array($status, ['cancelled', 'canceled'], true);
+                $session->is_rescheduled = $status === 'rescheduled';
                 $session->class_status = $classStatus ?: 'active';
             }
 
