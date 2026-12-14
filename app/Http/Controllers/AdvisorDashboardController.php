@@ -3,6 +3,9 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 use App\Models\ExamAttempt;
 use App\Models\Student;
 use App\Models\Guardian;
@@ -67,6 +70,74 @@ class AdvisorDashboardController extends Controller
         return response()->json([
             'message' => 'Guardian retrieved successfully',
             'guardian' => $guardian,
+        ], 200);
+    }
+
+    /**
+     * Update a guardian's profile information (admin only).
+     */
+    public function update(Request $request, $id)
+    {
+        $guardian = Guardian::find($id);
+
+        if (!$guardian) {
+            return response()->json([
+                'message' => 'Guardian not found.',
+            ], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'firstname' => 'sometimes|required|string|max:50',
+            'surname' => 'sometimes|required|string|max:50',
+            'email' => [
+                'sometimes',
+                'required',
+                'email',
+                'max:100',
+                Rule::unique('guardians', 'email')->ignore($guardian->id),
+            ],
+            'tel' => [
+                'sometimes',
+                'nullable',
+                'string',
+                'max:25',
+                Rule::unique('guardians', 'tel')->ignore($guardian->id),
+            ],
+            'gender' => 'sometimes|nullable|string|in:male,female,others',
+            'date_of_birth' => 'sometimes|nullable|date|before:today',
+            'location' => 'sometimes|nullable|string|max:255',
+            'address' => 'sometimes|nullable|string|max:500',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'message' => 'Validation failed.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $data = $validator->validated();
+        $fields = ['firstname', 'surname', 'email', 'tel', 'gender', 'date_of_birth', 'location', 'address'];
+        $updateData = [];
+
+        foreach ($fields as $field) {
+            if (array_key_exists($field, $data)) {
+                $updateData[$field] = $data[$field];
+            }
+        }
+
+        DB::transaction(function () use ($guardian, $updateData) {
+            if (!empty($updateData)) {
+                $guardian->update($updateData);
+            }
+        });
+
+        return response()->json([
+            'message' => 'Guardian updated successfully.',
+            'guardian' => $guardian->fresh([
+                'students.courseEnrollments.course',
+                'students.courseEnrollments.subjects.subject',
+            ]),
         ], 200);
     }
 }

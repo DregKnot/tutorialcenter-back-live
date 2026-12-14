@@ -444,6 +444,10 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
     Route::prefix('guardians')->group(function () {
         Route::get('/all', [App\Http\Controllers\AdvisorDashboardController::class, 'guardians']);
         Route::get('/{id}', [App\Http\Controllers\AdvisorDashboardController::class, 'show']);
+        Route::match(['put', 'patch'], '/update/{id}', [App\Http\Controllers\AdvisorDashboardController::class, 'update'])
+            ->middleware('staff.role:admin');
+        Route::match(['put', 'patch'], '/{id}', [App\Http\Controllers\AdvisorDashboardController::class, 'update'])
+            ->middleware('staff.role:admin');
     });
 
     Route::prefix('dashboard')->group(function () {

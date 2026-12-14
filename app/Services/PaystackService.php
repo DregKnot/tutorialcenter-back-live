@@ -502,7 +502,7 @@ class PaystackService
             // If no existing subjects were attached, provide default subjects based on course
             if ($restoredCount === 0 && !SubjectsEnrollment::where('course_enrollment_id', $enrollment->id)->exists()) {
                 $previousSubjectIds = SubjectsEnrollment::where('student_id', $student->id)
-                    ->whereHas('courseEnrollment', fn($q) => $q->where('course_id', $enrollment->course_id))
+                    ->whereHas('enrollment', fn($q) => $q->where('course_id', $enrollment->course_id))
                     ->pluck('subject_id')
                     ->unique();
 
@@ -533,13 +533,14 @@ class PaystackService
 
         $paymentPayload = [
             'amount' => $suppliedPrice,
-            'payment_method' => $channel ?: 'card',
+            'payment_method' => $this->localPaymentMethod($channel),
             'billing_cycle' => $billingCycle,
             'gateway' => 'paystack',
             'status' => 'successful',
             'paid_at' => $paidAt,
             'meta' => [
                 'paystack' => $rawPaystackData,
+                'paystack_channel' => strtolower(trim($channel ?: 'card')),
                 'processed_at' => now()->toIso8601String(),
             ],
         ];
@@ -597,6 +598,18 @@ class PaystackService
         }
 
         return $payment;
+    }
+
+    /** Keep provider channel names out of the existing payment_method enum. */
+    private function localPaymentMethod(string $channel): string
+    {
+        return match (strtolower(trim($channel))) {
+            '', 'card' => 'card',
+            'bank', 'bank_transfer', 'eft' => 'bank_transfer',
+            'ussd' => 'ussd',
+            'wallet', 'opay', 'mobile_money', 'qr', 'apple_pay' => 'wallet',
+            default => throw new \DomainException('Unsupported Paystack payment channel.'),
+        };
     }
 
     /**

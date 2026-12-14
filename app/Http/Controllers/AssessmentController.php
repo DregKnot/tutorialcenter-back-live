@@ -254,7 +254,7 @@ class AssessmentController extends Controller
     public function submit(Request $request, Assessment $assessment): JsonResponse
     {
         $validator = Validator::make($request->all(), [
-            'answers' => 'required|array',
+            'answers' => 'present|array',
             'answers.*.question_option_id' => 'nullable|integer',
             'answers.*.answer' => 'nullable|string',
             'answers.*.file_paths' => 'nullable|array|max:5',

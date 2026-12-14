@@ -265,24 +265,24 @@ class PaymentController extends Controller
                 $query->where('payment_method', $request->payment_method);
             }
 
-            // 3. Timeframe / Date Filters
+            // 3. Timeframe / Date Filters (against effective activity/payment date)
             if ($request->filled('timeframe') && $request->timeframe !== 'all') {
                 $tf = strtolower(trim($request->timeframe));
                 if ($tf === 'today') {
-                    $query->whereDate('created_at', \Carbon\Carbon::today());
+                    $query->whereRaw('DATE(COALESCE(paid_at, created_at)) = ?', [\Carbon\Carbon::today()->toDateString()]);
                 } elseif ($tf === 'week') {
-                    $query->where('created_at', '>=', \Carbon\Carbon::now()->subDays(7));
+                    $query->whereRaw('COALESCE(paid_at, created_at) >= ?', [\Carbon\Carbon::now()->subDays(7)->toDateTimeString()]);
                 } elseif ($tf === 'month') {
-                    $query->where('created_at', '>=', \Carbon\Carbon::now()->subDays(30));
+                    $query->whereRaw('COALESCE(paid_at, created_at) >= ?', [\Carbon\Carbon::now()->subDays(30)->toDateTimeString()]);
                 }
             }
 
             if ($request->filled('from_date')) {
-                $query->whereDate('created_at', '>=', $request->from_date);
+                $query->whereRaw('DATE(COALESCE(paid_at, created_at)) >= ?', [$request->from_date]);
             }
 
             if ($request->filled('to_date')) {
-                $query->whereDate('created_at', '<=', $request->to_date);
+                $query->whereRaw('DATE(COALESCE(paid_at, created_at)) <= ?', [$request->to_date]);
             }
 
             // 4. Global & Filtered Financial Summaries across the entire database
@@ -323,8 +323,10 @@ class PaymentController extends Controller
                 $request->input('paginate') === 'false' ||
                 $request->input('per_page') === 'all';
 
+            $query->orderByRaw('COALESCE(paid_at, created_at) DESC')->orderByDesc('id');
+
             if ($wantsAll) {
-                $paymentsList = $query->latest()->get();
+                $paymentsList = $query->get();
                 return response()->json([
                     'payments' => $paymentsList,
                     'data' => $paymentsList,
@@ -333,7 +335,7 @@ class PaymentController extends Controller
             }
 
             $perPage = min(max((int) $request->input('per_page', 20), 1), 500);
-            $payments = $query->latest()->paginate($perPage);
+            $payments = $query->paginate($perPage);
 
             return response()->json([
                 'payments' => $payments,
@@ -792,8 +794,32 @@ class PaymentController extends Controller
             $payment = $existingPayments->first();
             $created = false;
 
+            // Supersede stale unclaimed (> 48h) or failed open transfers instead of reusing old rows
+            if ($payment) {
+                $firstBankMeta = $payment->meta['bank_transfer'] ?? [];
+                $isUnclaimedStale = empty($firstBankMeta['claimed_paid_at'])
+                    && $payment->created_at
+                    && $payment->created_at->lt(now()->subHours(48));
+
+                if ($payment->status === 'failed' || $isUnclaimedStale) {
+                    foreach ($existingPayments as $stale) {
+                        $staleMeta = $stale->meta ?? [];
+                        $staleMeta['review'] = [
+                            'action' => 'superseded',
+                            'reason' => 'Stale or failed transfer replaced by fresh initiation.',
+                            'at' => now()->toIso8601String(),
+                        ];
+                        $stale->update([
+                            'status' => 'cancelled',
+                            'meta' => $staleMeta,
+                        ]);
+                    }
+                    $payment = null;
+                }
+            }
+
             // If duplicate open payments exist, cancel/supersede older duplicates
-            if ($existingPayments->count() > 1) {
+            if ($payment && $existingPayments->count() > 1) {
                 foreach ($existingPayments->slice(1) as $duplicate) {
                     $dupMeta = $duplicate->meta ?? [];
                     $dupMeta['review'] = [
@@ -1339,6 +1365,10 @@ class PaymentController extends Controller
                         ? \Carbon\Carbon::parse($bankTransfer['claimed_paid_at'])
                         : now());
 
+                $previousEndDate = $enrollment->end_date
+                    ? \Carbon\Carbon::parse($enrollment->end_date)->toIso8601String()
+                    : null;
+
                 $locked->update([
                     'status' => 'successful',
                     'amount' => $isWaived ? 0.00 : $locked->amount,
@@ -1347,6 +1377,7 @@ class PaymentController extends Controller
                         'original_amount' => $locked->amount,
                         'is_waived' => $isWaived,
                         'waiver_type' => $isWaived ? ($validated['waiver_type'] ?? 'test_account') : null,
+                        'previous_end_date' => $previousEndDate,
                         'bank_transfer' => array_merge($bankTransfer, [
                             'review' => [
                                 'action' => 'approved',

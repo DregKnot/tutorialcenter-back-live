@@ -45,6 +45,7 @@ class Classes extends Model
             'staff_id'       // foreign key on pivot referencing Staff
         )
             ->using(ClassStaff::class) // pivot model
+            ->wherePivotNull('deleted_at')
             ->withPivot('role')
             ->withTimestamps();
     }

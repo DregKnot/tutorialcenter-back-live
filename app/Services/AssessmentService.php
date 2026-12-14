@@ -347,7 +347,7 @@ class AssessmentService
             throw ValidationException::withMessages(['assessment' => 'This assessment is past its due date.']);
         }
 
-        return DB::transaction(function () use ($student, $assessment, $payload) {
+        $submission = DB::transaction(function () use ($student, $assessment, $payload) {
             $submission = AssessmentSubmission::firstOrCreate(
                 ['assessment_id' => $assessment->id, 'student_id' => $student->id],
                 ['total_marks' => $assessment->total_marks]
@@ -386,7 +386,7 @@ class AssessmentService
                             'feedback' => null,
                         ]
                     );
-                } elseif ($question->type === 'essay') {
+                } elseif (in_array($question->type, ['essay', 'theory'], true)) {
                     AssessmentAnswer::updateOrCreate(
                         ['submission_id' => $submission->id, 'question_id' => $question->id],
                         [
@@ -422,6 +422,11 @@ class AssessmentService
                 'percentage' => $assessment->total_marks > 0 ? round($score / $assessment->total_marks * 100, 2) : 0,
             ]);
 
+            return $submission->fresh('answers.files');
+        });
+
+        // A failed tutor notification must not roll back an assessment the student submitted.
+        try {
             if ($assessment->creator) {
                 Notification::send($assessment->creator, new AssessmentNotification(
                     'assessment_submitted',
@@ -429,9 +434,11 @@ class AssessmentService
                     ['assessment_id' => $assessment->id, 'submission_id' => $submission->id]
                 ));
             }
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
-            return $submission->fresh('answers.files');
-        });
+        return $submission;
     }
 
     /**
