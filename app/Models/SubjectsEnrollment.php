@@ -38,6 +38,14 @@ class SubjectsEnrollment extends Model
     }
 
     /**
+     * Alias for enrollment() relationship used in payment restoration queries.
+     */
+    public function courseEnrollment()
+    {
+        return $this->enrollment();
+    }
+
+    /**
      * The subject being enrolled.
      */
     public function subject()
