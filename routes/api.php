@@ -274,6 +274,8 @@ Route::prefix('guardians')->group(function () {
 
     Route::post('/resend-email', [GuardianController::class, 'resendEmailVerification']);
     Route::post('/login', [GuardianController::class, 'login']);
+    Route::post('/forget-password', [GuardianController::class, 'forgetPassword']);
+    Route::post('/change-password', [GuardianController::class, 'changePassword']);
 });
 
 /*
@@ -284,6 +286,8 @@ Route::prefix('guardians')->group(function () {
 Route::prefix('guardians')->middleware(['auth:sanctum', 'auth:guardian'])->group(function () {
     Route::get('/profile', [GuardianController::class, 'profile']);
     Route::post('/profile/update', [GuardianController::class, 'update']);
+    Route::post('/contact/change/request', [GuardianController::class, 'requestContactChange']);
+    Route::post('/contact/change/confirm', [GuardianController::class, 'confirmContactChange']);
     Route::get('/dashboard/wards', [GuardianDashboardController::class, 'getWardsDashboard']);
     Route::get('/dashboard/wards/{student_id}/performance', [GuardianDashboardController::class, 'getWardPerformance']);
     Route::get('/dashboard/wards/{student_id}/attendance', [GuardianDashboardController::class, 'getWardAttendance']);

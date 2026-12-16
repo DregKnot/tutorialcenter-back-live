@@ -13,9 +13,13 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Validator;
 use App\Services\EmailVerificationService;
 use Illuminate\Support\Facades\RateLimiter;
+use App\Notifications\ContactChangeOtpNotification;
 use App\Notifications\GuardianEmailVerificationNotification;
+use App\Notifications\StudentPasswordReset;
 use App\Services\BulkSMSService;
 use App\Support\PhoneNumber;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Validation\Rule;
 
 class GuardianController extends Controller
 {
@@ -835,5 +839,448 @@ class GuardianController extends Controller
         return response()->json([
             'guardian' => $request->user(),
         ]);
+    }
+
+    /**
+     * Forget Password - Send OTP to guardian email or phone
+     */
+    public function forgetPassword(Request $request)
+    {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+        if ($request->filled('email')) {
+            $request->merge(['email' => strtolower(trim($request->input('email')))]);
+        }
+
+        $request->validate([
+            'email' => 'nullable|email|exists:guardians,email|required_without:tel',
+            'tel' => [
+                'nullable',
+                'string',
+                'exists:guardians,tel',
+                'required_without:email',
+                PhoneNumber::validationRule(),
+            ],
+        ]);
+
+        $guardian = $request->email
+            ? Guardian::where('email', $request->email)->first()
+            : Guardian::where('tel', $request->tel)->first();
+
+        if (!$guardian) {
+            return response()->json([
+                'message' => 'Guardian not found.',
+            ], 404);
+        }
+
+        DB::beginTransaction();
+        try {
+            if ($request->email || $guardian->email) {
+                $this->sendPasswordResetEmail($guardian);
+            }
+
+            if ($request->tel || $guardian->tel) {
+                $this->sendPasswordResetOtp($guardian->tel);
+            }
+
+            DB::commit();
+
+            return response()->json([
+                'message' => 'Password reset OTP sent successfully.',
+            ], 200);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+
+            return response()->json([
+                'message' => 'Failed to send password reset OTP.',
+                'error' => config('app.debug') ? $e->getMessage() : null,
+            ], 500);
+        }
+    }
+
+    /**
+     * Change Guardian Password using OTP
+     */
+    public function changePassword(Request $request)
+    {
+        if ($request->filled('tel')) {
+            $request->merge(['tel' => PhoneNumber::sanitize($request->input('tel'))]);
+        }
+        if ($request->filled('email')) {
+            $request->merge(['email' => strtolower(trim($request->input('email')))]);
+        }
+
+        $request->validate([
+            'email' => 'nullable|email|exists:guardians,email|required_without:tel',
+            'tel' => [
+                'nullable',
+                'string',
+                'exists:guardians,tel',
+                'required_without:email',
+                PhoneNumber::validationRule(),
+            ],
+            'otp' => 'required|string',
+            'password' => [
+                'required',
+                'string',
+                'min:8',
+                'same:confirmPassword',
+            ],
+            'confirmPassword' => [
+                'required',
+                'string',
+                'min:8',
+                'same:password',
+            ],
+        ]);
+
+        $guardian = $request->email
+            ? Guardian::where('email', $request->email)->first()
+            : Guardian::where('tel', $request->tel)->first();
+
+        if (!$guardian) {
+            return response()->json([
+                'message' => 'Guardian not found.',
+            ], 404);
+        }
+
+        DB::beginTransaction();
+        try {
+            if ($request->email) {
+                $record = EmailVerification::where('verifiable_type', Guardian::class)
+                    ->where('verifiable_id', $guardian->id)
+                    ->where('token', $request->otp)
+                    ->where('expires_at', '>', now())
+                    ->first();
+
+                if (!$record) {
+                    DB::rollBack();
+
+                    return response()->json([
+                        'message' => 'Invalid or expired OTP.',
+                    ], 400);
+                }
+
+                $record->delete();
+            } elseif ($request->tel) {
+                $otpRecord = DB::table('phone_otps')
+                    ->where('tel', $guardian->tel)
+                    ->latest()
+                    ->first();
+
+                if (!$otpRecord) {
+                    DB::rollBack();
+
+                    return response()->json([
+                        'message' => 'OTP not found.',
+                    ], 400);
+                }
+
+                if (Carbon::parse($otpRecord->expires_at)->isPast()) {
+                    DB::rollBack();
+
+                    return response()->json([
+                        'message' => 'OTP expired.',
+                    ], 400);
+                }
+
+                if (!Hash::check($request->otp, $otpRecord->code)) {
+                    DB::rollBack();
+
+                    return response()->json([
+                        'message' => 'Invalid OTP.',
+                    ], 400);
+                }
+
+                DB::table('phone_otps')->where('tel', $otpRecord->tel)->delete();
+            }
+
+            $guardian->update([
+                'password' => Hash::make($request->password),
+            ]);
+
+            DB::commit();
+
+            return response()->json([
+                'message' => 'Password changed successfully.',
+            ], 200);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+
+            return response()->json([
+                'message' => 'Failed to change password.',
+                'error' => config('app.debug') ? $e->getMessage() : null,
+            ], 500);
+        }
+    }
+
+    /**
+     * Request Email or Phone Change OTP for authenticated Guardian
+     */
+    public function requestContactChange(Request $request)
+    {
+        $guardian = $request->user();
+
+        if (!$guardian instanceof Guardian) {
+            return response()->json([
+                'message' => 'Unauthorized. Please login first.',
+            ], 401);
+        }
+
+        $request->validate([
+            'type' => 'required|in:phone,email',
+            'value' => 'required|string',
+        ]);
+
+        $type = $request->input('type');
+        $rawValue = (string) $request->input('value');
+        $value = $type === 'phone'
+            ? PhoneNumber::sanitize($rawValue)
+            : strtolower(trim($rawValue));
+
+        if ($type === 'phone') {
+            Validator::make(['value' => $value], [
+                'value' => [
+                    'required',
+                    PhoneNumber::validationRule(),
+                    Rule::unique('guardians', 'tel')->ignore($guardian->id),
+                ],
+            ])->validate();
+
+            if ($value === $guardian->tel) {
+                return response()->json([
+                    'message' => 'This phone number is already your current phone number.',
+                    'errors' => ['value' => ['The new phone number must be different from your current one.']],
+                ], 422);
+            }
+        } else {
+            Validator::make(['value' => $value], [
+                'value' => [
+                    'required',
+                    'email',
+                    Rule::unique('guardians', 'email')->ignore($guardian->id),
+                ],
+            ])->validate();
+
+            if ($value === strtolower((string) $guardian->email)) {
+                return response()->json([
+                    'message' => 'This email is already your current email address.',
+                    'errors' => ['value' => ['The new email must be different from your current one.']],
+                ], 422);
+            }
+        }
+
+        DB::beginTransaction();
+        try {
+            $existingRequest = DB::table('contact_change_requests')
+                ->where('requestable_type', Guardian::class)
+                ->where('requestable_id', $guardian->id)
+                ->where('change_type', $type)
+                ->where('is_verified', false)
+                ->where('otp_expires_at', '>', now())
+                ->first();
+
+            if ($existingRequest) {
+                DB::rollBack();
+
+                return response()->json([
+                    'message' => 'OTP already sent. Please wait.',
+                    'expires_at' => $existingRequest->otp_expires_at,
+                ], 429);
+            }
+
+            DB::table('contact_change_requests')
+                ->where('requestable_type', Guardian::class)
+                ->where('requestable_id', $guardian->id)
+                ->where('change_type', $type)
+                ->delete();
+
+            $code = random_int(100000, 999999);
+
+            if ($type === 'email') {
+                Notification::route('mail', $value)
+                    ->notify(new ContactChangeOtpNotification($code, 'email'));
+            } else {
+                app(BulkSMSService::class)->sendSMS(
+                    $value,
+                    "Your Tutorial Center phone change verification code is {$code}. It expires in 10 minutes."
+                );
+                logger()->info("Guardian SMS contact-change OTP for {$value}: {$code}");
+            }
+
+            DB::table('contact_change_requests')->insert([
+                'requestable_type' => Guardian::class,
+                'requestable_id' => $guardian->id,
+                'change_type' => $type,
+                'new_value' => $value,
+                'otp_code' => $code,
+                'otp_expires_at' => now()->addMinutes(10),
+                'is_verified' => false,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            DB::commit();
+
+            return response()->json([
+                'message' => "OTP sent successfully to your {$type}.",
+                'type' => $type,
+                'value' => $value,
+                'expires_in_minutes' => 10,
+            ], 200);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+
+            return response()->json([
+                'message' => 'Failed to send OTP.',
+                'error' => config('app.debug') ? $e->getMessage() : null,
+            ], 500);
+        }
+    }
+
+    /**
+     * Confirm Guardian Email or Phone change using OTP
+     */
+    public function confirmContactChange(Request $request)
+    {
+        $guardian = $request->user();
+
+        if (!$guardian instanceof Guardian) {
+            return response()->json([
+                'message' => 'Unauthorized. Please login first.',
+            ], 401);
+        }
+
+        $request->validate([
+            'type' => 'required|in:phone,email',
+            'otp' => 'required|string|size:6',
+            'value' => 'required|string',
+        ], [
+            'type.required' => 'Change type is required.',
+            'type.in' => 'Invalid change type.',
+            'otp.required' => 'OTP is required.',
+            'otp.size' => 'OTP must be 6 digits.',
+            'value.required' => 'Value is required.',
+        ]);
+
+        $type = $request->input('type');
+        $value = $type === 'phone'
+            ? PhoneNumber::sanitize((string) $request->input('value'))
+            : strtolower(trim((string) $request->input('value')));
+
+        DB::beginTransaction();
+        try {
+            $changeRequest = DB::table('contact_change_requests')
+                ->where('requestable_type', Guardian::class)
+                ->where('requestable_id', $guardian->id)
+                ->where('change_type', $type)
+                ->where('otp_code', $request->otp)
+                ->where('new_value', $value)
+                ->where('is_verified', false)
+                ->latest()
+                ->lockForUpdate()
+                ->first();
+
+            if (!$changeRequest) {
+                DB::rollBack();
+
+                return response()->json([
+                    'message' => 'Invalid or already used OTP.',
+                ], 400);
+            }
+
+            if (Carbon::parse($changeRequest->otp_expires_at)->isPast()) {
+                DB::table('contact_change_requests')
+                    ->where('id', $changeRequest->id)
+                    ->delete();
+
+                DB::rollBack();
+
+                return response()->json([
+                    'message' => 'OTP has expired. Please request a new one.',
+                ], 400);
+            }
+
+            $oldValue = $type === 'phone' ? $guardian->tel : $guardian->email;
+
+            if ($type === 'phone') {
+                $guardian->update([
+                    'tel' => $changeRequest->new_value,
+                    'tel_verified_at' => now(),
+                ]);
+            } else {
+                $guardian->update([
+                    'email' => $changeRequest->new_value,
+                    'email_verified_at' => now(),
+                ]);
+            }
+
+            DB::table('contact_change_requests')
+                ->where('id', $changeRequest->id)
+                ->update([
+                    'is_verified' => true,
+                    'updated_at' => now(),
+                ]);
+
+            if ($type === 'phone' && $oldValue) {
+                DB::table('phone_otps')->where('tel', $oldValue)->delete();
+            }
+
+            DB::commit();
+
+            return response()->json([
+                'message' => ucfirst($type) . ' updated successfully.',
+                'type' => $type,
+                'new_value' => $changeRequest->new_value,
+                'verified_at' => now(),
+                'guardian' => $guardian->fresh(),
+            ], 200);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+
+            return response()->json([
+                'message' => 'Failed to confirm contact change.',
+                'error' => config('app.debug') ? $e->getMessage() : null,
+            ], 500);
+        }
+    }
+
+    protected function sendPasswordResetEmail(Guardian $guardian): void
+    {
+        EmailVerification::where('verifiable_type', Guardian::class)
+            ->where('verifiable_id', $guardian->id)
+            ->delete();
+
+        $token = (string) random_int(100000, 999999);
+
+        EmailVerification::create([
+            'verifiable_type' => Guardian::class,
+            'verifiable_id' => $guardian->id,
+            'token' => $token,
+            'expires_at' => now()->addMinutes(30),
+        ]);
+
+        $guardian->notify(new StudentPasswordReset($token));
+    }
+
+    protected function sendPasswordResetOtp(string $tel): void
+    {
+        DB::table('phone_otps')->where('tel', $tel)->delete();
+
+        $code = random_int(100000, 999999);
+        $message = "Your Tutorial Center guardian password reset code is {$code}. It expires in 10 minutes.";
+
+        app(BulkSMSService::class)->sendSMS($tel, $message);
+
+        DB::table('phone_otps')->insert([
+            'tel' => $tel,
+            'code' => Hash::make($code),
+            'expires_at' => Carbon::now()->addMinutes(10),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        logger()->info("Guardian password reset OTP for {$tel} is {$code}");
     }
 }
