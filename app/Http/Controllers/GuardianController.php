@@ -488,7 +488,7 @@ class GuardianController extends Controller
                 'middlename' => 'nullable|string|max:50',
                 'surname' => 'nullable|string|max:50',
                 'gender' => 'nullable|string|in:male,female,others',
-                'profile_picture' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
+                'profile_picture' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048',
                 'date_of_birth' => 'nullable|date|before:today',
                 'location' => 'nullable|string',
                 'address' => 'nullable|string',

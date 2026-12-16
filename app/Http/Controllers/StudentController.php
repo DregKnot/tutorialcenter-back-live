@@ -370,7 +370,9 @@ class StudentController extends Controller
                 'middlename' => 'nullable|string|max:50',
                 'surname' => 'nullable|string|max:50',
                 'gender' => 'nullable|string|in:male,female,others',
-                'profile_picture' => 'nullable',
+                'profile_picture' => $request->hasFile('profile_picture')
+                    ? 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048'
+                    : 'nullable',
                 'date_of_birth' => 'nullable|date|before:today',
                 'location' => 'nullable|string',
                 'address' => 'nullable|string',
@@ -1986,10 +1988,15 @@ class StudentController extends Controller
             'billing_cycle' => 'required|in:monthly,quarterly,semi_annual,annual',
             'exam_track' => 'nullable|string|max:20',
             'reason' => 'required|string|min:5|max:1000',
+            'profile_picture' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:2048',
         ]);
 
         try {
             $result = DB::transaction(function () use ($request, $validated, $studentId) {
+                $profilePicturePath = null;
+                if ($request->hasFile('profile_picture')) {
+                    $profilePicturePath = $request->file('profile_picture')->store('student_profile_pictures', 'public');
+                }
                 $course = Course::whereKey($validated['course_id'])
                     ->where('status', 'active')
                     ->lockForUpdate()
@@ -2031,6 +2038,9 @@ class StudentController extends Controller
                     if (!empty($validated['password'])) {
                         $updateData['password'] = Hash::make($validated['password']);
                     }
+                    if ($profilePicturePath) {
+                        $updateData['profile_picture'] = $profilePicturePath;
+                    }
                     $student->update($updateData);
                 } else {
                     $student = Student::create([
@@ -2044,6 +2054,7 @@ class StudentController extends Controller
                         'location' => $validated['location'],
                         'address' => $validated['address'] ?? null,
                         'department' => $validated['department'],
+                        'profile_picture' => $profilePicturePath,
                         'email_verified_at' => null,
                         'tel_verified_at' => null,
                     ]);
