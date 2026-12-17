@@ -157,33 +157,54 @@ class Student extends Model
 
     public function hasActiveCourseSubscription($courseId): bool
     {
-        $enrollment = $this->courseEnrollments()
+        if (!$courseId) {
+            return false;
+        }
+
+        return $this->courseEnrollments()
             ->where('course_id', $courseId)
             ->where('status', 'active')
-            ->first();
-
-        return $enrollment ? $enrollment->isActive() : false;
+            ->get()
+            ->contains(fn (CoursesEnrollment $enrollment) => $enrollment->isActive());
     }
 
     public function canAccessExam($examYearId): bool
     {
         $examYear = ExamYear::with([
             'examBody.course',
-            'subject'
+            'subject',
         ])->find($examYearId);
 
-        if (!$examYear) {
+        if (!$examYear || !$examYear->examBody) {
             return false;
         }
 
-        return
-            $this->hasActiveCourseSubscription(
-                $examYear->examBody->course_id
-            )
-            &&
-            $this->enrolledInSubject(
-                $examYear->subject_id
-            );
+        $courseId = $examYear->examBody->course_id;
+        if (!$this->hasActiveCourseSubscription($courseId)) {
+            return false;
+        }
+
+        if ($this->enrolledInSubject($examYear->subject_id)) {
+            return true;
+        }
+
+        // Handle duplicate same-name subjects within the same active enrolled course
+        $targetName = strtolower(trim((string) ($examYear->subject?->name ?? '')));
+        if ($targetName === '') {
+            return false;
+        }
+
+        return $this->courseEnrollments()
+            ->where('course_id', $courseId)
+            ->where('status', 'active')
+            ->with('subjects.subject')
+            ->get()
+            ->filter(fn (CoursesEnrollment $enrollment) => $enrollment->isActive())
+            ->contains(function (CoursesEnrollment $enrollment) use ($targetName) {
+                return $enrollment->subjects->contains(function ($subEnrollment) use ($targetName) {
+                    return strtolower(trim((string) ($subEnrollment->subject?->name ?? ''))) === $targetName;
+                });
+            });
     }
 
     // Each student can have many feedbacks
