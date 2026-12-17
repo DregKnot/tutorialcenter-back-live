@@ -153,3 +153,66 @@ it('allows starting JAMB practice with 2 or 3 registered subjects and rejects em
 
     $tooManyResponse->assertStatus(422);
 });
+
+it('returns available exams for duplicate same-name JAMB subject within active course enrollment while blocking unregistered subjects', function () {
+    [$student, $examYearIds] = setupJambExamStudent(['Use Of English', 'Physics']);
+
+    $course = Course::first();
+    $examBody = ExamBody::first();
+
+    $dupChemistryRegistered = Subject::create([
+        'name' => 'Chemistry',
+        'description' => 'JAMB Chemistry',
+        'banner' => 'chem.png',
+        'status' => 'active',
+        'departments' => ['science'],
+    ]);
+    $activeEnrollment = CoursesEnrollment::where('student_id', $student->id)
+        ->where('course_id', $course->id)
+        ->first();
+    SubjectsEnrollment::create([
+        'course_enrollment_id' => $activeEnrollment->id,
+        'subject_id' => $dupChemistryRegistered->id,
+        'student_id' => $student->id,
+        'progress' => 0,
+    ]);
+
+    $dupChemistryExamSubject = Subject::create([
+        'name' => 'Chemistry',
+        'description' => 'Duplicate Chemistry Subject Row',
+        'banner' => 'chem2.png',
+        'status' => 'active',
+        'departments' => ['science'],
+    ]);
+    $dupChemistryYear = ExamYear::create([
+        'exam_body_id' => $examBody->id,
+        'subject_id' => $dupChemistryExamSubject->id,
+        'year' => 2024,
+        'status' => 'active',
+    ]);
+
+    $unregisteredMath = Subject::create([
+        'name' => 'Mathematics',
+        'description' => 'Not registered',
+        'banner' => 'math.png',
+        'status' => 'active',
+        'departments' => ['science'],
+    ]);
+    $unregisteredMathYear = ExamYear::create([
+        'exam_body_id' => $examBody->id,
+        'subject_id' => $unregisteredMath->id,
+        'year' => 2024,
+        'status' => 'active',
+    ]);
+
+    $token = $student->createToken('test-token')->plainTextToken;
+    $res = $this->withHeaders(['Authorization' => "Bearer {$token}"])
+        ->getJson('/api/students/exams/available');
+
+    $res->assertOk();
+    $returnedIds = collect($res->json('data'))->pluck('id')->all();
+
+    expect($returnedIds)->toContain(...$examYearIds);
+    expect($returnedIds)->toContain($dupChemistryYear->id);
+    expect($returnedIds)->not->toContain($unregisteredMathYear->id);
+});
