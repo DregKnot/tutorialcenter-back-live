@@ -9,11 +9,16 @@ use App\Models\AssessmentQuestionOption;
 use App\Models\AssessmentSubmission;
 use App\Models\Classes;
 use App\Models\ClassStaff;
+use App\Models\Course;
+use App\Models\CoursesEnrollment;
+use App\Models\PrivateClassEnrollment;
 use App\Models\Staff;
 use App\Models\Student;
+use App\Models\Subject;
 use App\Models\SubjectsEnrollment;
 use App\Notifications\AssessmentNotification;
 use Carbon\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
@@ -114,9 +119,10 @@ class AssessmentService
                 'due_at' => $dueAt,
             ]);
 
-            $students = StudentNotificationService::enrolledStudents($assessment->subject_id)->get();
-
-            $students = $students->unique('id');
+            $eligibleIds = $this->eligibleEnrolledStudentIds($assessment);
+            $students = $eligibleIds->isEmpty()
+                ? collect()
+                : Student::whereIn('id', $eligibleIds)->get()->unique('id');
             if (StudentNotificationService::enabled()) {
                 if (! $wasPublished) {
                     foreach ($students as $student) {
@@ -186,64 +192,38 @@ class AssessmentService
     /**
      * Return assessments assigned to a student, with the student's own submission state.
      *
-     * Only published, opened assessments in subjects the student is enrolled in.
+     * Only published, opened/closed assessments in subjects/classes matching the student's
+     * active paid enrollments (including O-Levels cross-course tracks and private classes).
      */
     public function studentAssessments(Student $student): array
     {
-        // 1. Direct subject enrollments
-        $directSubjectIds = SubjectsEnrollment::where('student_id', $student->id)
-            ->whereNull('deleted_at')
-            ->pluck('subject_id');
+        $eligibility = $this->buildStudentEligibilityContext($student);
 
-        // 2. Subject enrollments via course enrollments (fallback only if no explicit direct enrollments)
-        if ($directSubjectIds->isNotEmpty()) {
-            $allSubjectIds = $directSubjectIds->unique()->filter()->values();
-        } else {
-            $enrolledCourseIds = DB::table('courses_enrollments')
-                ->where('student_id', $student->id)
-                ->whereNull('deleted_at')
-                ->pluck('course_id');
-
-            $courseSubjectIds = DB::table('course_subject')
-                ->whereIn('course_id', $enrolledCourseIds)
-                ->pluck('subject_id');
-
-            $allSubjectIds = $courseSubjectIds->unique()->filter()->values();
-        }
-
-        $publicClassIds = Classes::where('is_private', false)
-            ->whereIn('subject_id', $allSubjectIds)
-            ->pluck('id');
-
-        $privateClassIds = Classes::where('is_private', true)
-            ->where('private_student_id', $student->id)
-            ->pluck('id');
-
-        $accessibleClassIds = $publicClassIds->concat($privateClassIds)->unique()->values();
-
-        $assessments = Assessment::with(['class.subject', 'creator'])
-            ->where(function ($query) use ($allSubjectIds, $accessibleClassIds, $student) {
-                // Enrolled subjects/classes assessments (published or closed)
-                // Air-gap: exclude any private class assessments not belonging to this student
-                $query->where(function ($q) use ($allSubjectIds, $accessibleClassIds) {
-                    $q->where(function($subQ) use ($allSubjectIds) {
-                        $subQ->whereIn('subject_id', $allSubjectIds)
-                             ->where(function($cq) {
-                                 $cq->whereNull('class_id')
-                                    ->orWhereHas('class', fn($c) => $c->where('is_private', false));
-                             });
-                    })
-                    ->orWhereIn('class_id', $accessibleClassIds);
-                })->whereIn('status', [Assessment::PUBLISHED, Assessment::CLOSED]);
-
-                // Always include any assessment for which this student has a submission record
-                $query->orWhereHas('submissions', function ($q) use ($student) {
-                    $q->where('student_id', $student->id);
-                });
+        $assessments = Assessment::with(['class.subject', 'class.privateEnrollment', 'subject', 'creator'])
+            ->where(function ($query) use ($student) {
+                $query->whereIn('status', [Assessment::PUBLISHED, Assessment::CLOSED])
+                    ->orWhereHas('submissions', function ($q) use ($student) {
+                        $q->where('student_id', $student->id);
+                    });
             })
             ->where('status', '!=', Assessment::DRAFT)
             ->latest()
-            ->get();
+            ->get()
+            ->filter(function (Assessment $assessment) use ($student, $eligibility) {
+                $hasSubmission = $assessment->submissions()
+                    ->where('student_id', $student->id)
+                    ->exists();
+                if ($hasSubmission) {
+                    return true;
+                }
+
+                if (! in_array($assessment->status, [Assessment::PUBLISHED, Assessment::CLOSED], true)) {
+                    return false;
+                }
+
+                return $this->studentCanAccessAssessmentWithContext($student, $assessment, $eligibility);
+            })
+            ->values();
 
         return $assessments->map(function (Assessment $a) use ($student) {
             $submission = $this->submissionFor($student, $a);
@@ -614,10 +594,7 @@ class AssessmentService
      */
     public function aggregateStats(Assessment $assessment): array
     {
-        $enrolledIds = SubjectsEnrollment::where('subject_id', $assessment->subject_id)
-            ->whereNull('deleted_at')
-            ->distinct()
-            ->pluck('student_id');
+        $enrolledIds = $this->eligibleEnrolledStudentIds($assessment);
 
         $submissions = AssessmentSubmission::where('assessment_id', $assessment->id)
             ->whereNull('deleted_at')
@@ -628,8 +605,8 @@ class AssessmentService
         $absent = $submissions->where('status', AssessmentSubmission::ABSENT);
         $inProgress = $submissions->where('status', AssessmentSubmission::IN_PROGRESS);
 
-        $submittedStudentIds = $submissions->pluck('student_id')->toArray();
-        $notStarted = $enrolledIds->reject(fn ($id) => in_array($id, $submittedStudentIds, true));
+        $submittedStudentIds = $submissions->pluck('student_id')->map(fn ($id) => (int) $id)->toArray();
+        $notStarted = $enrolledIds->reject(fn ($id) => in_array((int) $id, $submittedStudentIds, true));
 
         $avgPercentage = $graded->avg('percentage');
         $passMark = (float) $assessment->pass_mark;
@@ -675,10 +652,7 @@ class AssessmentService
 
             $locked->update(['status' => Assessment::CLOSED]);
 
-            $enrolledIds = SubjectsEnrollment::where('subject_id', $locked->subject_id)
-                ->whereNull('deleted_at')
-                ->distinct()
-                ->pluck('student_id');
+            $enrolledIds = $this->eligibleEnrolledStudentIds($locked);
 
             $existing = AssessmentSubmission::where('assessment_id', $locked->id)
                 ->whereIn('student_id', $enrolledIds)
@@ -856,21 +830,305 @@ class AssessmentService
     }
 
     /**
-     * Throw unless the student is enrolled in the assessment's subject.
+     * Restrict course enrollments to active, paid, non-expired records.
+     */
+    private function applyActiveEnrollmentFilter($query, ?array $courseIds = null): void
+    {
+        $now = now();
+
+        $query->whereNull('deleted_at')
+            ->where('status', 'active')
+            ->where(function ($subQ) use ($now) {
+                $subQ->whereNull('end_date')
+                    ->orWhere('end_date', '>=', $now);
+            })
+            ->where(function ($payQ) {
+                $payQ->whereNotNull('paid_at')
+                    ->orWhereHas('payments', function ($pq) {
+                        $pq->whereIn('status', ['successful', 'paid']);
+                    })
+                    ->orWhere(function ($unseededQ) {
+                        $unseededQ->whereDoesntHave('payments')
+                            ->where(function ($codeQ) {
+                                $codeQ->whereNull('enrollment_code')
+                                    ->orWhere(function ($nonTempQ) {
+                                        $nonTempQ->where('enrollment_code', 'not like', 'TMP-%')
+                                            ->where('enrollment_code', 'not like', 'TEMP%');
+                                    });
+                            });
+                    });
+            });
+
+        if (! empty($courseIds)) {
+            $query->whereIn('course_id', $courseIds);
+        }
+    }
+
+    /**
+     * Normalize known subject naming variants across tracks.
+     */
+    private function normalizeSubjectVariants(?string $name): array
+    {
+        $norm = strtolower(trim((string) $name));
+        if ($norm === '') {
+            return [];
+        }
+
+        $variants = [$norm];
+        if ($norm === 'english language') {
+            $variants[] = 'english';
+        } elseif ($norm === 'english') {
+            $variants[] = 'english language';
+        } elseif ($norm === 'furher mathematics') {
+            $variants[] = 'further mathematics';
+        } elseif ($norm === 'further mathematics') {
+            $variants[] = 'furher mathematics';
+        }
+
+        return array_values(array_unique($variants));
+    }
+
+    /**
+     * Resolve course track and matching subject IDs/variants for an assessment.
+     */
+    private function resolveAssessmentTrack(Assessment $assessment): array
+    {
+        $assessment->loadMissing(['class.subject', 'subject']);
+        $class = $assessment->class;
+        $subject = $assessment->subject ?: $class?->subject;
+        $primarySubjectId = (int) ($assessment->subject_id ?: ($class?->subject_id ?: 0));
+        $title = strtolower(trim((string) ($class?->title ?? '')));
+
+        $courseIds = null;
+        if ($title !== '' && (
+            str_starts_with($title, 'o-level') ||
+            str_starts_with($title, 'waec') ||
+            str_starts_with($title, 'neco') ||
+            str_starts_with($title, 'gce')
+        )) {
+            $resolved = Course::where(function ($q) {
+                $q->whereRaw("LOWER(title) LIKE '%waec%'")
+                    ->orWhereRaw("LOWER(title) LIKE '%neco%'")
+                    ->orWhereRaw("LOWER(title) LIKE '%gce%'")
+                    ->orWhereRaw("LOWER(title) LIKE '%o-level%'")
+                    ->orWhereRaw("LOWER(title) LIKE '%o level%'");
+            })->pluck('id')->all();
+            $courseIds = ! empty($resolved) ? array_map('intval', $resolved) : [2, 3, 4];
+        } elseif ($title !== '' && str_starts_with($title, 'jamb')) {
+            $resolved = Course::whereRaw("LOWER(title) LIKE '%jamb%'")->pluck('id')->all();
+            $courseIds = ! empty($resolved) ? array_map('intval', $resolved) : [1];
+        } elseif ($primarySubjectId > 0) {
+            $linkedCourseIds = DB::table('course_subject')
+                ->where('subject_id', $primarySubjectId)
+                ->pluck('course_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+            if (! empty($linkedCourseIds)) {
+                $courseIds = $linkedCourseIds;
+            }
+        }
+
+        $variants = $courseIds !== null ? $this->normalizeSubjectVariants($subject?->name) : [];
+        $subjectIds = collect([$primarySubjectId, (int) ($class?->subject_id ?? 0)])
+            ->filter()
+            ->unique()
+            ->values();
+
+        if (! empty($variants)) {
+            $variantIds = Subject::whereIn(DB::raw('LOWER(TRIM(name))'), $variants)
+                ->pluck('id');
+            $subjectIds = $subjectIds->concat($variantIds)->map(fn ($id) => (int) $id)->unique()->values();
+        }
+
+        return [
+            'course_ids' => $courseIds,
+            'subject_ids' => $subjectIds->all(),
+            'variants' => $variants,
+            'primary_subject_id' => $primarySubjectId,
+        ];
+    }
+
+    /**
+     * Resolve strictly active, paid student IDs eligible for an assessment.
+     */
+    private function eligibleEnrolledStudentIds(Assessment $assessment): Collection
+    {
+        $assessment->loadMissing(['class.privateEnrollment', 'class.privateStudent', 'class.subject', 'subject']);
+        $class = $assessment->class;
+
+        if ($class && $class->is_private) {
+            $studentId = (int) ($class->private_student_id ?? 0);
+            if (! $studentId) {
+                return collect();
+            }
+
+            $priv = $class->privateEnrollment;
+            if ($priv) {
+                $isActivePrivate = $priv->status === 'active'
+                    && (! $priv->expires_at || $priv->expires_at->copy()->endOfDay()->gte(now()))
+                    && ((int) $priv->session_quota <= 0 || (int) $priv->sessions_completed < (int) $priv->session_quota);
+
+                return $isActivePrivate ? collect([$studentId]) : collect();
+            }
+
+            if (PrivateClassEnrollment::withTrashed()->where('class_id', $class->id)->exists()) {
+                return collect();
+            }
+
+            if (CoursesEnrollment::where('student_id', $studentId)->exists()) {
+                $hasActiveCourse = CoursesEnrollment::where('student_id', $studentId)
+                    ->where(fn ($q) => $this->applyActiveEnrollmentFilter($q))
+                    ->exists();
+
+                return $hasActiveCourse ? collect([$studentId]) : collect();
+            }
+
+            return collect([$studentId]);
+        }
+
+        $track = $this->resolveAssessmentTrack($assessment);
+        $subjectIds = $track['subject_ids'];
+        $courseIds = $track['course_ids'];
+
+        if (empty($subjectIds)) {
+            return collect();
+        }
+
+        // 1. Students with explicit active paid subject enrollments matching the track/subject
+        $directIds = CoursesEnrollment::query()
+            ->where(fn ($q) => $this->applyActiveEnrollmentFilter($q, $courseIds))
+            ->whereHas('subjects', function ($sq) use ($subjectIds) {
+                $sq->whereNull('deleted_at')->whereIn('subject_id', $subjectIds);
+            })
+            ->pluck('student_id');
+
+        // 2. Active paid course enrollments without explicit subject selections (course-wide fallback)
+        $courseSubjectCourseIds = DB::table('course_subject')
+            ->whereIn('subject_id', $subjectIds)
+            ->pluck('course_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $fallbackIds = collect();
+        $effectiveCourseIds = $courseIds !== null
+            ? array_values(array_intersect($courseIds, $courseSubjectCourseIds))
+            : $courseSubjectCourseIds;
+
+        if (! empty($effectiveCourseIds)) {
+            $fallbackIds = CoursesEnrollment::query()
+                ->where(fn ($q) => $this->applyActiveEnrollmentFilter($q, $effectiveCourseIds))
+                ->whereDoesntHave('subjects', fn ($sq) => $sq->whereNull('deleted_at'))
+                ->pluck('student_id');
+        }
+
+        return $directIds
+            ->concat($fallbackIds)
+            ->map(fn ($id) => (int) $id)
+            ->filter()
+            ->unique()
+            ->values();
+    }
+
+    /**
+     * Build an in-memory map of a student's active paid enrollments and subjects.
+     */
+    private function buildStudentEligibilityContext(Student $student): array
+    {
+        $activeEnrollments = CoursesEnrollment::with(['subjects.subject'])
+            ->where('student_id', $student->id)
+            ->where(fn ($q) => $this->applyActiveEnrollmentFilter($q))
+            ->get();
+
+        $byCourse = [];
+        foreach ($activeEnrollments as $enrollment) {
+            $cid = (int) $enrollment->course_id;
+            if (! isset($byCourse[$cid])) {
+                $byCourse[$cid] = ['subject_ids' => [], 'variants' => []];
+            }
+
+            $activeSubs = $enrollment->subjects->whereNull('deleted_at');
+            if ($activeSubs->isNotEmpty()) {
+                foreach ($activeSubs as $subEnrollment) {
+                    $sid = (int) $subEnrollment->subject_id;
+                    if ($sid) {
+                        $byCourse[$cid]['subject_ids'][$sid] = true;
+                    }
+                    foreach ($this->normalizeSubjectVariants($subEnrollment->subject?->name) as $variant) {
+                        $byCourse[$cid]['variants'][$variant] = true;
+                    }
+                }
+            } else {
+                $linkedSubjectIds = DB::table('course_subject')
+                    ->where('course_id', $cid)
+                    ->pluck('subject_id');
+                $linkedSubjects = Subject::whereIn('id', $linkedSubjectIds)->get(['id', 'name']);
+                foreach ($linkedSubjects as $linked) {
+                    $byCourse[$cid]['subject_ids'][(int) $linked->id] = true;
+                    foreach ($this->normalizeSubjectVariants($linked->name) as $variant) {
+                        $byCourse[$cid]['variants'][$variant] = true;
+                    }
+                }
+            }
+        }
+
+        return ['by_course' => $byCourse];
+    }
+
+    private function studentCanAccessAssessmentWithContext(Student $student, Assessment $assessment, array $context): bool
+    {
+        $assessment->loadMissing(['class.privateEnrollment', 'class.subject', 'subject']);
+        $class = $assessment->class;
+
+        if ($class && $class->is_private) {
+            if ((int) $class->private_student_id !== (int) $student->id) {
+                return false;
+            }
+            $priv = $class->privateEnrollment;
+            if ($priv) {
+                return $priv->status === 'active'
+                    && (! $priv->expires_at || $priv->expires_at->copy()->endOfDay()->gte(now()))
+                    && ((int) $priv->session_quota <= 0 || (int) $priv->sessions_completed < (int) $priv->session_quota);
+            }
+            if (PrivateClassEnrollment::withTrashed()->where('class_id', $class->id)->exists()) {
+                return false;
+            }
+            if (CoursesEnrollment::where('student_id', $student->id)->exists()) {
+                return ! empty($context['by_course']);
+            }
+            return true;
+        }
+
+        $track = $this->resolveAssessmentTrack($assessment);
+        $allowedCourseIds = $track['course_ids'];
+        $targetSubjectIds = $track['subject_ids'];
+        $targetVariants = $track['variants'];
+
+        foreach ($context['by_course'] as $courseId => $entry) {
+            if ($allowedCourseIds !== null && ! in_array((int) $courseId, $allowedCourseIds, true)) {
+                continue;
+            }
+
+            foreach ($targetSubjectIds as $sid) {
+                if (isset($entry['subject_ids'][(int) $sid])) {
+                    return true;
+                }
+            }
+
+            foreach ($targetVariants as $variant) {
+                if (isset($entry['variants'][$variant])) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Throw unless the student is actively enrolled in the assessment's subject/class.
      */
     private function ensureStudentEnrolled(Student $student, Assessment $assessment): void
     {
-        // Air-gap check: If assessment is linked to a private class, strictly verify student ownership
-        if ($assessment->class && $assessment->class->is_private) {
-            if ((int) $assessment->class->private_student_id !== (int) $student->id) {
-                throw ValidationException::withMessages([
-                    'assessment' => 'Unauthorized. This assessment is reserved for a private student.',
-                ]);
-            }
-            return;
-        }
-
-        // Allow student to view details if they already submitted this assessment
         $hasSubmission = AssessmentSubmission::where('assessment_id', $assessment->id)
             ->where('student_id', $student->id)
             ->exists();
@@ -878,42 +1136,9 @@ class AssessmentService
             return;
         }
 
-        $directEnrolled = SubjectsEnrollment::where('subject_id', $assessment->subject_id)
-            ->where('student_id', $student->id)
-            ->whereNull('deleted_at')
-            ->exists();
-
-        if ($directEnrolled) {
+        $context = $this->buildStudentEligibilityContext($student);
+        if ($this->studentCanAccessAssessmentWithContext($student, $assessment, $context)) {
             return;
-        }
-
-        // Only fall back to course_subject if the student has no explicit subjects_enrollments defined
-        $hasExplicitSubjectEnrollments = SubjectsEnrollment::where('student_id', $student->id)->exists();
-        if (! $hasExplicitSubjectEnrollments) {
-            $enrolledCourseIds = DB::table('courses_enrollments')
-                ->where('student_id', $student->id)
-                ->whereNull('deleted_at')
-                ->where('status', 'active')
-                ->pluck('course_id');
-
-            $inCourse = DB::table('course_subject')
-                ->whereIn('course_id', $enrolledCourseIds)
-                ->where('subject_id', $assessment->subject_id)
-                ->exists();
-
-            if ($inCourse) {
-                return;
-            }
-
-            if ($assessment->class && $assessment->class->subject_id) {
-                $inClassSubject = DB::table('course_subject')
-                    ->whereIn('course_id', $enrolledCourseIds)
-                    ->where('subject_id', $assessment->class->subject_id)
-                    ->exists();
-                if ($inClassSubject) {
-                    return;
-                }
-            }
         }
 
         throw ValidationException::withMessages(['assessment' => 'You are not enrolled in this assessment.']);
