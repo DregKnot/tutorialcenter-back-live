@@ -102,7 +102,7 @@ class StudentExamController extends Controller
     public function startJamb(Request $request)
     {
         $request->validate([
-            'exam_year_ids' => 'required|array|size:4',
+            'exam_year_ids' => 'required|array|min:1|max:4',
             'exam_year_ids.*' => 'required|exists:exam_years,id',
             'timer' => 'nullable|integer|min:1',
             'paper_types' => 'nullable|array',
