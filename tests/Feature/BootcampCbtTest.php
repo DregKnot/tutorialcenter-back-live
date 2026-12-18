@@ -511,22 +511,22 @@ test('converts UTC ISO timestamps to Africa/Lagos and enforces expiry on submit 
         ->assertJsonPath('code', 'CBT_CLOSED');
 });
 
-test('prevents a participant phone number from taking more than one exam on the same day', function () {
+test('allows Mathematics and Use of English on the same day but rejects a repeat submission for either CBT', function () {
     $admin = makeStaff('admin');
     $adminHeaders = staffHeaders($admin);
     $today = now(config('app.timezone'))->format('Y-m-d');
-    $eng = makeSubject('English Language', 'JAMB');
-    $lit = makeSubject('Literature', 'JAMB');
+    $eng = makeSubject('Mathematics', 'JAMB');
+    $lit = makeSubject('Use of English', 'JAMB');
 
     $cbt1 = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Today Exam A',
+        'title' => 'JAMB Mathematics',
         'subject_id' => $eng->id,
         'exam_date' => $today,
         'questions' => sampleQuestions(2),
     ])->assertCreated();
 
     $cbt2 = $this->withHeaders($adminHeaders)->postJson('/api/admin/bootcamp/cbts', [
-        'title' => 'Today Exam B',
+        'title' => 'JAMB Use of English',
         'subject_id' => $lit->id,
         'exam_date' => $today,
         'questions' => sampleQuestions(2),
@@ -557,27 +557,33 @@ test('prevents a participant phone number from taking more than one exam on the 
         'full_name' => 'Tolu Ade',
         'phone' => '+2348022223333',
     ])->assertStatus(409)
-        ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+        ->assertJsonPath('code', 'ALREADY_REGISTERED');
 
-    $this->postJson("/api/public/bootcamp/cbt/{$token2}/login", [
-        'phone' => '08022223333',
-        'pin' => $pin,
-    ])->assertOk()
-        ->assertJsonPath('data.already_taken_today', true)
-        ->assertJsonPath('data.today_attempt.title', 'Today Exam A');
+    $credentials = ['phone' => '08022223333', 'pin' => $pin];
+    $this->postJson("/api/public/bootcamp/cbt/{$token2}/login", $credentials)
+        ->assertOk()
+        ->assertJsonPath('data.attempt', null)
+        ->assertJsonPath('data.already_taken_today', false)
+        ->assertJsonPath('data.today_attempt', null);
 
-    $this->postJson("/api/public/bootcamp/cbt/{$token2}/start", [
-        'phone' => '08022223333',
-        'pin' => $pin,
-    ])->assertStatus(409)
-        ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+    $q2 = $this->postJson("/api/public/bootcamp/cbt/{$token2}/start", $credentials)
+        ->assertOk()->json('data.questions');
 
-    $this->postJson("/api/public/bootcamp/cbt/{$token2}/submit", [
-        'phone' => '08022223333',
-        'pin' => $pin,
-        'answers' => [],
-    ])->assertStatus(409)
-        ->assertJsonPath('code', 'ALREADY_TAKEN_TODAY');
+    $this->postJson("/api/public/bootcamp/cbt/{$token2}/submit", $credentials + [
+        'answers' => [(string) $q2[0]['id'] => 'A'],
+    ])->assertOk()->assertJsonPath('data.today_attempt.title', 'JAMB Use of English');
+
+    foreach ([$token1 => 'JAMB Mathematics', $token2 => 'JAMB Use of English'] as $token => $title) {
+        $this->postJson("/api/public/bootcamp/cbt/{$token}/login", $credentials)
+            ->assertOk()
+            ->assertJsonPath('data.attempt.is_completed', true)
+            ->assertJsonPath('data.attempt.score', 1)
+            ->assertJsonPath('data.today_attempt.title', $title);
+        $this->postJson("/api/public/bootcamp/cbt/{$token}/start", $credentials)
+            ->assertStatus(409)->assertJsonPath('code', 'ALREADY_COMPLETED');
+        $this->postJson("/api/public/bootcamp/cbt/{$token}/submit", $credentials + ['answers' => []])
+            ->assertStatus(409)->assertJsonPath('code', 'ALREADY_COMPLETED');
+    }
 });
 
 test('tracks bootcamp class link joins vs rejoins accurately across phone and visitor identities', function () {
