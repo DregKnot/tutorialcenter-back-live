@@ -1728,6 +1728,7 @@ class StudentController extends Controller
                 $enrollmentStatus = 'active';
             } elseif ($pendingCourseEnrollments->isNotEmpty() || $student->payments->contains(function ($p) {
                 if ($p->status !== 'pending') return false;
+                if ($p->gateway === 'paystack') return false;
                 if ($p->payment_method === 'bank_transfer') {
                     $claimedAt = $p->meta['bank_transfer']['claimed_paid_at'] ?? null;
                     return !empty($claimedAt);

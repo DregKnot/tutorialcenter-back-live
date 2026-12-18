@@ -2,10 +2,12 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\CoursesEnrollment;
 use App\Models\Subject;
 use App\Models\SubjectsEnrollment;
 use App\Services\AdminNotificationService;
 use App\Services\OnboardingAchievementService;
+use App\Services\SubjectEnrollmentSyncService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -647,10 +649,31 @@ class SubjectController extends Controller
                 ->where('student_id', $request->student_id)
                 ->first();
 
-            if ($existingEnrollment) {
-                if ($existingEnrollment->trashed()) {
-                    $existingEnrollment->restore();
+            if ($existingEnrollment && !$existingEnrollment->trashed()) {
+                return response()->json([
+                    'message' => 'Subject enrolled successfully.',
+                    'enrollment' => $existingEnrollment,
+                ], 200);
+            }
+
+            $courseEnrollment = CoursesEnrollment::with('course')->find($request->course_enrollment_id);
+            if ($courseEnrollment) {
+                $syncService = app(SubjectEnrollmentSyncService::class);
+                $maxSubjects = $syncService->maxSubjectsForCourse($courseEnrollment->course, $courseEnrollment);
+                $activeCount = SubjectsEnrollment::where('course_enrollment_id', $courseEnrollment->id)
+                    ->where('student_id', $request->student_id)
+                    ->count();
+
+                if ($activeCount >= $maxSubjects) {
+                    $courseTitle = $courseEnrollment->course?->title ?? 'this course';
+                    return response()->json([
+                        'message' => "Maximum of {$maxSubjects} subjects allowed for {$courseTitle}.",
+                    ], 422);
                 }
+            }
+
+            if ($existingEnrollment) {
+                $existingEnrollment->restore();
 
                 return response()->json([
                     'message' => 'Subject enrolled successfully.',

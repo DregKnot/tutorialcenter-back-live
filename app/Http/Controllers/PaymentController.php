@@ -14,6 +14,7 @@ use App\Services\BankTransferNotificationService;
 use App\Services\ExamPreparationAchievementService;
 use App\Services\PaystackService;
 use App\Services\StudentNotificationService;
+use App\Services\SubjectEnrollmentSyncService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -188,12 +189,22 @@ class PaymentController extends Controller
             ->where('student_id', $studentId)
             ->where(function ($q) {
                 // Only return payments that are:
-                // 1) Non-bank payments (e.g. card/paystack/manual)
-                // 2) Successful bank transfers
-                // 3) Bank transfers where the student actually submitted/claimed proof of payment
-                $q->where('gateway', '!=', 'bank')
-                  ->orWhere('status', 'successful')
-                  ->orWhereNotNull('meta->bank_transfer->claimed_paid_at');
+                // 1) Successful payments
+                // 2) Settled/failed/refunded Paystack payments (exclude uncompleted pending checkouts)
+                // 3) Non-bank/non-paystack manual rows
+                // 4) Pending bank transfers ONLY if the student actually claimed payment
+                $q->where('status', 'successful')
+                  ->orWhere(function ($ps) {
+                      $ps->where('gateway', 'paystack')
+                         ->where('status', '!=', 'pending');
+                  })
+                  ->orWhere(function ($other) {
+                      $other->whereNotIn('gateway', ['bank', 'paystack']);
+                  })
+                  ->orWhere(function ($bank) {
+                      $bank->where('gateway', 'bank')
+                           ->whereNotNull('meta->bank_transfer->claimed_paid_at');
+                  });
             })
             ->latest()
             ->get();
@@ -596,6 +607,294 @@ class PaymentController extends Controller
     /**
      * Public / Authenticated: Verify Paystack payment atomically and activate courses.
      */
+    /**
+     * Persist expected student/course/subject selections in the DB before opening Paystack checkout
+     * so webhook/verify never loses selected subjects if gateway metadata is stripped or dropped.
+     */
+    public function initiatePaystackPayment(Request $request)
+    {
+        $validated = $request->validate([
+            'type' => 'nullable|string|max:50',
+            'reference' => 'nullable|string|max:120',
+            'student_id' => 'nullable|integer|exists:students,id',
+            'course_id' => 'nullable|integer|exists:courses,id',
+            'course_enrollment_id' => 'nullable|integer|exists:courses_enrollments,id',
+            'billing_cycle' => 'nullable|string|in:monthly,quarterly,semi_annual,annual',
+            'exam_track' => 'nullable|string|max:50',
+            'price' => 'nullable|numeric|min:0',
+            'is_renewal' => 'nullable|boolean',
+            'referral_code' => 'nullable|string|max:100',
+            'guardian_id' => 'nullable|integer',
+            'subjects' => 'nullable|array',
+            'subjects.*' => 'nullable',
+            'courses' => 'nullable|array|min:1',
+            'courses.*.course_id' => 'required_with:courses|integer|exists:courses,id',
+            'courses.*.course_enrollment_id' => 'nullable|integer|exists:courses_enrollments,id',
+            'courses.*.billing_cycle' => 'nullable|string|in:monthly,quarterly,semi_annual,annual',
+            'courses.*.exam_track' => 'nullable|string|max:50',
+            'courses.*.price' => 'nullable|numeric|min:0',
+            'courses.*.is_renewal' => 'nullable|boolean',
+            'courses.*.subjects' => 'nullable|array',
+            'students' => 'nullable|array|min:1',
+            'students.*.student_id' => 'required_with:students|integer|exists:students,id',
+            'students.*.courses' => 'required_with:students|array|min:1',
+            'students.*.courses.*.course_id' => 'required_with:students|integer|exists:courses,id',
+            'students.*.courses.*.course_enrollment_id' => 'nullable|integer|exists:courses_enrollments,id',
+            'students.*.courses.*.billing_cycle' => 'nullable|string|in:monthly,quarterly,semi_annual,annual',
+            'students.*.courses.*.exam_track' => 'nullable|string|max:50',
+            'students.*.courses.*.price' => 'nullable|numeric|min:0',
+            'students.*.courses.*.is_renewal' => 'nullable|boolean',
+            'students.*.courses.*.subjects' => 'nullable|array',
+        ]);
+
+        $type = $validated['type'] ?? (!empty($validated['students']) ? 'guardian_enrollment' : 'student_enrollment');
+        $entries = [];
+
+        if (!empty($validated['students'])) {
+            foreach ($validated['students'] as $studentEntry) {
+                foreach ($studentEntry['courses'] as $courseEntry) {
+                    $entries[] = array_merge($courseEntry, ['student_id' => (int) $studentEntry['student_id']]);
+                }
+            }
+        } elseif (!empty($validated['courses']) && !empty($validated['student_id'])) {
+            foreach ($validated['courses'] as $courseEntry) {
+                $entries[] = array_merge($courseEntry, ['student_id' => (int) $validated['student_id']]);
+            }
+        } elseif (!empty($validated['student_id']) && !empty($validated['course_id'])) {
+            $entries[] = [
+                'student_id' => (int) $validated['student_id'],
+                'course_id' => (int) $validated['course_id'],
+                'course_enrollment_id' => $validated['course_enrollment_id'] ?? null,
+                'billing_cycle' => $validated['billing_cycle'] ?? 'monthly',
+                'exam_track' => $validated['exam_track'] ?? null,
+                'price' => $validated['price'] ?? null,
+                'is_renewal' => $validated['is_renewal'] ?? false,
+                'subjects' => $validated['subjects'] ?? [],
+            ];
+        }
+
+        if (empty($entries)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'No course or student payload provided for Paystack initiation.',
+            ], 422);
+        }
+
+        $reference = trim((string) ($validated['reference'] ?? ''));
+        if ($reference === '') {
+            $reference = 'PS-' . strtoupper(Str::random(14));
+        }
+
+        if (Payment::where('gateway_reference', $reference)->where('status', 'successful')->exists()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'This payment reference has already been settled.',
+            ], 409);
+        }
+
+        $guardianId = $validated['guardian_id'] ?? null;
+        if (!$guardianId && auth('sanctum')->check() && auth('sanctum')->user() instanceof \App\Models\Guardian) {
+            $guardianId = auth('sanctum')->user()->id;
+        }
+
+        $syncService = app(SubjectEnrollmentSyncService::class);
+
+        try {
+            $result = DB::transaction(function () use ($entries, $type, $reference, $validated, $guardianId, $syncService) {
+                $createdPayments = [];
+                $subjectsByEnrollment = [];
+
+                foreach ($entries as $entry) {
+                    $student = Student::findOrFail((int) $entry['student_id']);
+                    $course = Course::findOrFail((int) $entry['course_id']);
+                    $billingCycle = $entry['billing_cycle'] ?? 'monthly';
+                    $months = match ($billingCycle) {
+                        'quarterly' => 3,
+                        'semi_annual' => 6,
+                        'annual' => 12,
+                        default => 1,
+                    };
+
+                    $enrollment = null;
+                    if (!empty($entry['course_enrollment_id'])) {
+                        $enrollment = CoursesEnrollment::withTrashed()->findOrFail((int) $entry['course_enrollment_id']);
+                        if ((int) $enrollment->student_id !== (int) $student->id || (int) $enrollment->course_id !== (int) $course->id) {
+                            abort(422, 'The enrollment does not match the student or course.');
+                        }
+                    } else {
+                        $enrollment = CoursesEnrollment::withTrashed()
+                            ->where('course_id', $course->id)
+                            ->where('student_id', $student->id)
+                            ->first();
+                    }
+
+                    $isCurrentlyActive = $enrollment && !$enrollment->trashed()
+                        && $enrollment->status === 'active'
+                        && $enrollment->end_date
+                        && \Carbon\Carbon::parse($enrollment->end_date)->isFuture();
+                    $isRenewal = (bool) ($entry['is_renewal'] ?? ($type === 'course_renewal' || $isCurrentlyActive));
+
+                    $calcPrice = (float) ($course->price * $months);
+                    if ($months > 1) {
+                        $calcPrice *= 0.95;
+                    }
+                    $price = ($enrollment && (float) $enrollment->cost > 0 && $enrollment->billing_cycle === $billingCycle)
+                        ? (float) $enrollment->cost
+                        : ($calcPrice > 0 ? $calcPrice : (float) ($entry['price'] ?? 0));
+
+                    $examTrack = !empty($entry['exam_track'])
+                        ? strtoupper(trim($entry['exam_track']))
+                        : ($enrollment?->exam_track ?: match ((int) $course->id) {
+                            1 => 'JAMB',
+                            2 => 'WAEC',
+                            3 => 'NECO',
+                            4 => 'GCE',
+                            default => 'WAEC',
+                        });
+
+                    if (!$enrollment) {
+                        $enrollment = CoursesEnrollment::create([
+                            'course_id' => $course->id,
+                            'exam_track' => $examTrack,
+                            'student_id' => $student->id,
+                            'enrollment_code' => CoursesEnrollment::generateTemporaryCode(),
+                            'status' => 'pending',
+                            'billing_cycle' => $billingCycle,
+                            'cost' => $price,
+                            'start_date' => now(),
+                            'end_date' => now()->addMonths($months),
+                            'expires_at' => now()->addHours(48),
+                        ]);
+                    } else {
+                        if ($enrollment->trashed()) {
+                            $enrollment->restore();
+                        }
+                        if (!$isCurrentlyActive && empty($enrollment->enrollment_code)) {
+                            $enrollment->update([
+                                'enrollment_code' => CoursesEnrollment::generateTemporaryCode(),
+                                'expires_at' => $enrollment->expires_at ?: now()->addHours(48),
+                                'billing_cycle' => $billingCycle,
+                                'cost' => $price,
+                                'exam_track' => $examTrack,
+                            ]);
+                        }
+                    }
+
+                    $rawSubjects = is_array($entry['subjects'] ?? null) ? $entry['subjects'] : [];
+                    $resolvedSubjectIds = !empty($rawSubjects) ? $syncService->resolveSubjectIds($rawSubjects) : [];
+                    $isJamb = $syncService->isJambCourse($course, $enrollment);
+
+                    if ($isJamb && (count($rawSubjects) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS || count($resolvedSubjectIds) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS)) {
+                        abort(422, 'JAMB students can select at most ' . SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS . ' subjects.');
+                    }
+
+                    if (empty($resolvedSubjectIds)) {
+                        $existingSubjectIds = SubjectsEnrollment::where('course_enrollment_id', $enrollment->id)
+                            ->where('student_id', $student->id)
+                            ->pluck('subject_id')
+                            ->map(fn ($id) => (int) $id)
+                            ->values()
+                            ->all();
+
+                        if (!empty($existingSubjectIds) && (!$isJamb || count($existingSubjectIds) <= SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS)) {
+                            $resolvedSubjectIds = $existingSubjectIds;
+                        }
+                    }
+
+                    if ($isJamb && empty($resolvedSubjectIds)) {
+                        abort(422, 'Please select 1 to 4 subjects for JAMB before proceeding to payment.');
+                    }
+
+                    if (!empty($resolvedSubjectIds) && !$isCurrentlyActive && !$isRenewal) {
+                        $syncService->syncEnrollmentSubjects($enrollment, $resolvedSubjectIds, pruneExtras: true);
+                    }
+
+                    Payment::where('course_enrollment_id', $enrollment->id)
+                        ->where('student_id', $student->id)
+                        ->where('gateway', 'paystack')
+                        ->where('status', 'pending')
+                        ->where('gateway_reference', '!=', $reference)
+                        ->get()
+                        ->each(function (Payment $stale) use ($reference) {
+                            $staleMeta = $stale->meta ?? [];
+                            $staleMeta['paystack_superseded'] = [
+                                'by_reference' => $reference,
+                                'at' => now()->toIso8601String(),
+                            ];
+                            $stale->update([
+                                'status' => 'cancelled',
+                                'meta' => $staleMeta,
+                            ]);
+                        });
+
+                    $payment = Payment::updateOrCreate(
+                        [
+                            'gateway_reference' => $reference,
+                            'course_enrollment_id' => $enrollment->id,
+                        ],
+                        [
+                            'student_id' => $student->id,
+                            'amount' => $price,
+                            'currency' => 'NGN',
+                            'payment_method' => 'card',
+                            'gateway' => 'paystack',
+                            'status' => 'pending',
+                            'billing_cycle' => $billingCycle,
+                            'meta' => [
+                                'selected_subjects' => $resolvedSubjectIds,
+                                'paystack_initiated' => [
+                                    'type' => $type,
+                                    'reference' => $reference,
+                                    'student_id' => $student->id,
+                                    'course_id' => $course->id,
+                                    'course_enrollment_id' => $enrollment->id,
+                                    'billing_cycle' => $billingCycle,
+                                    'exam_track' => $examTrack,
+                                    'price' => $price,
+                                    'is_renewal' => $isRenewal,
+                                    'referral_code' => $validated['referral_code'] ?? null,
+                                    'guardian_id' => $guardianId,
+                                    'initiated_at' => now()->toIso8601String(),
+                                ],
+                            ],
+                        ]
+                    );
+
+                    $subjectsByEnrollment[$enrollment->id] = $resolvedSubjectIds;
+                    $createdPayments[] = $payment;
+                }
+
+                return [
+                    'payments' => $createdPayments,
+                    'subjects_by_enrollment' => $subjectsByEnrollment,
+                ];
+            });
+
+            return response()->json([
+                'success' => true,
+                'reference' => $reference,
+                'selected_subjects_by_enrollment' => $result['subjects_by_enrollment'],
+                'payments' => $result['payments'],
+            ], 201);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], $e->getStatusCode());
+        } catch (\Throwable $e) {
+            Log::error('initiatePaystackPayment error', [
+                'reference' => $reference,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to initiate Paystack checkout.',
+                'error' => config('app.debug') ? $e->getMessage() : null,
+            ], 500);
+        }
+    }
+
     public function verifyPaystackPayment(Request $request, PaystackService $paystackService)
     {
         $validated = $request->validate([
@@ -711,11 +1010,21 @@ class PaymentController extends Controller
             'guardian_id' => 'nullable|integer',
         ]);
 
-        $enrollment = CoursesEnrollment::withTrashed()->find($validated['course_enrollment_id']);
+        $enrollment = CoursesEnrollment::withTrashed()->with('course')->find($validated['course_enrollment_id']);
 
         if ((int) $enrollment->student_id !== (int) $validated['student_id']) {
             return response()->json([
                 'message' => 'The enrollment does not belong to this student.',
+            ], 422);
+        }
+
+        $syncService = app(SubjectEnrollmentSyncService::class);
+        $rawSubjects = is_array($validated['subjects'] ?? null) ? $validated['subjects'] : [];
+        $resolvedSubjects = !empty($rawSubjects) ? $syncService->resolveSubjectIds($rawSubjects) : [];
+        if ($syncService->isJambCourse($enrollment->course, $enrollment)
+            && (count($rawSubjects) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS || count($resolvedSubjects) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS)) {
+            return response()->json([
+                'message' => 'JAMB students can select at most ' . SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS . ' subjects.',
             ], 422);
         }
 
@@ -1018,22 +1327,23 @@ class PaymentController extends Controller
                             'status' => 'pending',
                             'billing_cycle' => $billingCycle,
                             'cost' => $price,
+                            'start_date' => now(),
+                            'end_date' => now()->addMonths($months),
                             'expires_at' => now()->addHours(48),
                         ]);
                     }
 
-                    // Attach subjects
-                    $subjects = $courseData['subjects'] ?? [];
-                    if (!empty($subjects) && is_array($subjects)) {
-                        foreach ($subjects as $subId) {
-                            if (is_numeric($subId) && Subject::where('id', (int) $subId)->exists()) {
-                                SubjectsEnrollment::firstOrCreate([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $student->id,
-                                    'subject_id' => (int) $subId,
-                                ]);
-                            }
-                        }
+                    // Attach subjects (enforcing JAMB max 4 and validating IDs cleanly)
+                    $syncService = app(SubjectEnrollmentSyncService::class);
+                    $subjects = is_array($courseData['subjects'] ?? null) ? $courseData['subjects'] : [];
+                    $resolvedGuardianSubjects = !empty($subjects) ? $syncService->resolveSubjectIds($subjects) : [];
+                    if ($syncService->isJambCourse($course, $enrollment)
+                        && (count($subjects) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS || count($resolvedGuardianSubjects) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS)) {
+                        abort(422, 'JAMB students can select at most ' . SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS . ' subjects.');
+                    }
+                    if (!empty($resolvedGuardianSubjects)) {
+                        $syncService->syncEnrollmentSubjects($enrollment, $resolvedGuardianSubjects, pruneExtras: false);
+                        $subjects = $resolvedGuardianSubjects;
                     }
 
                     // Create open bank payment row
@@ -1423,75 +1733,9 @@ class PaymentController extends Controller
                     'termination_reason' => null,
                 ]);
 
-                // Activate/create SubjectsEnrollment rows
-                $savedSubjectIds = $bankTransfer['subjects'] ?? [];
-                if (!empty($savedSubjectIds) && is_array($savedSubjectIds)) {
-                    foreach ($savedSubjectIds as $subjectItem) {
-                        $subId = 0;
-                        if (is_numeric($subjectItem)) {
-                            $subId = (int) $subjectItem;
-                        } elseif (is_array($subjectItem) && !empty($subjectItem['id'])) {
-                            $subId = (int) $subjectItem['id'];
-                        }
-
-                        if ($subId > 0 && Subject::where('id', $subId)->exists()) {
-                            $subEnrollment = SubjectsEnrollment::withTrashed()
-                                ->where('course_enrollment_id', $enrollment->id)
-                                ->where('student_id', $enrollment->student_id)
-                                ->where('subject_id', $subId)
-                                ->first();
-
-                            if ($subEnrollment) {
-                                if ($subEnrollment->trashed()) {
-                                    $subEnrollment->restore();
-                                }
-                            } else {
-                                SubjectsEnrollment::create([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $enrollment->student_id,
-                                    'subject_id' => $subId,
-                                ]);
-                            }
-                        }
-                    }
-                } else {
-                    // Fallback: restore any previously deleted enrollments
-                    $restoredCount = SubjectsEnrollment::withTrashed()
-                        ->where('course_enrollment_id', $enrollment->id)
-                        ->where('student_id', $enrollment->student_id)
-                        ->restore();
-
-                    // If student still has no subjects, restore from their previous enrollment for this course, or enroll in all active subjects for this course
-                    if ($restoredCount === 0 && !SubjectsEnrollment::where('course_enrollment_id', $enrollment->id)->exists()) {
-                        $previousSubjectIds = SubjectsEnrollment::where('student_id', $enrollment->student_id)
-                            ->whereHas('courseEnrollment', fn($q) => $q->where('course_id', $enrollment->course_id))
-                            ->pluck('subject_id')
-                            ->unique();
-
-                        if ($previousSubjectIds->isNotEmpty()) {
-                            foreach ($previousSubjectIds as $subId) {
-                                SubjectsEnrollment::firstOrCreate([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $enrollment->student_id,
-                                    'subject_id' => $subId,
-                                ]);
-                            }
-                        } else {
-                            $queryCourseId = in_array((int) $enrollment->course_id, [2, 3, 4], true) ? 4 : $enrollment->course_id;
-                            $defaultSubjects = Subject::whereHas('courses', function ($cq) use ($queryCourseId) {
-                                $cq->where('courses.id', $queryCourseId);
-                            })->where('status', 'active')->get();
-
-                            foreach ($defaultSubjects as $defSub) {
-                                SubjectsEnrollment::firstOrCreate([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $enrollment->student_id,
-                                    'subject_id' => $defSub->id,
-                                ]);
-                            }
-                        }
-                    }
-                }
+                // Activate/create SubjectsEnrollment rows using explicit saved selection and guarding JAMB catalogue fallback
+                $syncService = app(SubjectEnrollmentSyncService::class);
+                $this->syncSubjectsOnApproval($enrollment, $locked, $syncService, $isRenewal);
 
                 app(BankTransferNotificationService::class)->send($locked, 'approved');
 
@@ -1504,6 +1748,8 @@ class PaymentController extends Controller
                     ->get();
 
                 foreach ($siblings as $sibling) {
+                    $sibMeta = $sibling->meta ?? [];
+                    $sibIsRenewal = !empty(($sibMeta['bank_transfer'] ?? [])['is_renewal']);
                     $sibEnrollment = CoursesEnrollment::withTrashed()->find($sibling->course_enrollment_id);
                     if ($sibEnrollment) {
                         $sibCycle = $sibling->billing_cycle ?: $sibEnrollment->billing_cycle ?: 'monthly';
@@ -1530,7 +1776,6 @@ class PaymentController extends Controller
                             'termination_reason' => null,
                         ]);
                     }
-                    $sibMeta = $sibling->meta ?? [];
                     $sibling->update([
                         'status' => 'successful',
                         'paid_at' => $paidAt,
@@ -1546,6 +1791,9 @@ class PaymentController extends Controller
                             ]),
                         ]),
                     ]);
+                    if ($sibEnrollment) {
+                        $this->syncSubjectsOnApproval($sibEnrollment, $sibling, $syncService, $sibIsRenewal);
+                    }
                     app(BankTransferNotificationService::class)->send($sibling, 'approved');
                     if ($sibling->student) {
                         StudentNotificationService::notify($sibling->student, 'bank transfer approved', [
@@ -1853,6 +2101,7 @@ class PaymentController extends Controller
         try {
             DB::transaction(function () use ($enrollment, $request) {
                 $now = now();
+                $hadPriorSuccessfulPayment = $enrollment->payments()->where('status', 'successful')->exists();
                 $permanentCode = \App\Models\CoursesEnrollment::generatePermanentCode($enrollment->id);
 
                 $enrollment->update([
@@ -1863,14 +2112,14 @@ class PaymentController extends Controller
                     'termination_reason' => null,
                 ]);
 
-                // Find pending or bank transfer payment
+                // Find pending or initiated payment
                 $payment = $enrollment->payments()->whereIn('status', ['pending', 'initiated'])->latest()->first();
-                $savedSubjectIds = [];
+                $isRenewal = $hadPriorSuccessfulPayment;
 
                 if ($payment) {
                     $meta = $payment->meta ?? [];
                     $bankTransfer = $meta['bank_transfer'] ?? [];
-                    $savedSubjectIds = $bankTransfer['subjects'] ?? [];
+                    $isRenewal = $isRenewal || !empty($bankTransfer['is_renewal']);
 
                     $payment->update([
                         'status' => 'successful',
@@ -1888,74 +2137,13 @@ class PaymentController extends Controller
                     ]);
                 }
 
-                // Activate/create SubjectsEnrollment
-                if (!empty($savedSubjectIds) && is_array($savedSubjectIds)) {
-                    foreach ($savedSubjectIds as $subjectItem) {
-                        $subId = 0;
-                        if (is_numeric($subjectItem)) {
-                            $subId = (int) $subjectItem;
-                        } elseif (is_array($subjectItem) && !empty($subjectItem['id'])) {
-                            $subId = (int) $subjectItem['id'];
-                        }
-
-                        if ($subId > 0 && \App\Models\Subject::where('id', $subId)->exists()) {
-                            $subEnrollment = \App\Models\SubjectsEnrollment::withTrashed()
-                                ->where('course_enrollment_id', $enrollment->id)
-                                ->where('student_id', $enrollment->student_id)
-                                ->where('subject_id', $subId)
-                                ->first();
-
-                            if ($subEnrollment) {
-                                if ($subEnrollment->trashed()) {
-                                    $subEnrollment->restore();
-                                }
-                            } else {
-                                \App\Models\SubjectsEnrollment::create([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $enrollment->student_id,
-                                    'subject_id' => $subId,
-                                    'status' => 'active',
-                                ]);
-                            }
-                        }
-                    }
-                } else {
-                    // Fallback: restore or attach default subjects for course
-                    $restoredCount = \App\Models\SubjectsEnrollment::withTrashed()
-                        ->where('course_enrollment_id', $enrollment->id)
-                        ->where('student_id', $enrollment->student_id)
-                        ->restore();
-
-                    if ($restoredCount === 0 && !\App\Models\SubjectsEnrollment::where('course_enrollment_id', $enrollment->id)->exists()) {
-                        $previousSubjectIds = \App\Models\SubjectsEnrollment::where('student_id', $enrollment->student_id)
-                            ->whereHas('courseEnrollment', fn($q) => $q->where('course_id', $enrollment->course_id))
-                            ->pluck('subject_id')
-                            ->unique();
-
-                        if ($previousSubjectIds->isNotEmpty()) {
-                            foreach ($previousSubjectIds as $subId) {
-                                \App\Models\SubjectsEnrollment::firstOrCreate([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $enrollment->student_id,
-                                    'subject_id' => $subId,
-                                ]);
-                            }
-                        } else {
-                            $queryCourseId = in_array((int) $enrollment->course_id, [2, 3, 4], true) ? 4 : $enrollment->course_id;
-                            $defaultSubjects = \App\Models\Subject::whereHas('courses', function ($cq) use ($queryCourseId) {
-                                $cq->where('courses.id', $queryCourseId);
-                            })->where('status', 'active')->get();
-
-                            foreach ($defaultSubjects as $defSub) {
-                                \App\Models\SubjectsEnrollment::firstOrCreate([
-                                    'course_enrollment_id' => $enrollment->id,
-                                    'student_id' => $enrollment->student_id,
-                                    'subject_id' => $defSub->id,
-                                ]);
-                            }
-                        }
-                    }
-                }
+                $subjectSourcePayment = $payment ?? $enrollment->payments()->latest('id')->first();
+                $this->syncSubjectsOnApproval(
+                    $enrollment,
+                    $subjectSourcePayment,
+                    app(SubjectEnrollmentSyncService::class),
+                    $isRenewal
+                );
             });
 
             return response()->json([
@@ -1970,6 +2158,85 @@ class PaymentController extends Controller
                 'message' => 'Failed to approve enrollment: ' . $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Activate or restore approved subjects from payment metadata while blocking >4 JAMB catalogue fallback.
+     */
+    protected function syncSubjectsOnApproval(
+        CoursesEnrollment $enrollment,
+        ?Payment $payment,
+        SubjectEnrollmentSyncService $syncService,
+        bool $isRenewal
+    ): void {
+        $enrollment->loadMissing('course');
+        $savedSubjectIds = [];
+
+        if ($payment) {
+            $extracted = $syncService->extractPaymentSubjectData($payment, (int) $enrollment->student_id, (int) $enrollment->course_id);
+            $rawSubjects = $extracted['raw_subjects'] ?? data_get($payment->meta ?? [], 'bank_transfer.subjects', []);
+            if (is_array($rawSubjects) && !empty($rawSubjects)) {
+                $savedSubjectIds = $syncService->resolveSubjectIds($rawSubjects);
+            } elseif (!empty($extracted['ids'])) {
+                $savedSubjectIds = $extracted['ids'];
+            }
+        }
+
+        if (!empty($savedSubjectIds)) {
+            if ($syncService->isJambCourse($enrollment->course, $enrollment) && count($savedSubjectIds) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS) {
+                Log::warning('Truncating oversized subject list on JAMB approval', [
+                    'enrollment_id' => $enrollment->id,
+                    'payment_id' => $payment?->id,
+                    'count' => count($savedSubjectIds),
+                ]);
+                $savedSubjectIds = array_slice($savedSubjectIds, 0, SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS);
+            }
+            $syncService->syncEnrollmentSubjects($enrollment, $savedSubjectIds, pruneExtras: !$isRenewal);
+            return;
+        }
+
+        $restoredCount = SubjectsEnrollment::withTrashed()
+            ->where('course_enrollment_id', $enrollment->id)
+            ->where('student_id', $enrollment->student_id)
+            ->restore();
+
+        if ($restoredCount > 0 || SubjectsEnrollment::where('course_enrollment_id', $enrollment->id)->exists()) {
+            return;
+        }
+
+        $previousSubjectIds = SubjectsEnrollment::where('student_id', $enrollment->student_id)
+            ->whereHas('courseEnrollment', fn ($q) => $q->where('course_id', $enrollment->course_id))
+            ->pluck('subject_id')
+            ->unique()
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
+
+        if (!empty($previousSubjectIds)) {
+            $syncService->syncEnrollmentSubjects($enrollment, $previousSubjectIds, pruneExtras: false);
+            return;
+        }
+
+        $queryCourseId = in_array((int) $enrollment->course_id, [2, 3, 4], true) ? 4 : $enrollment->course_id;
+        $defaultSubjects = Subject::whereHas('courses', function ($cq) use ($queryCourseId) {
+            $cq->where('courses.id', $queryCourseId);
+        })->where('status', 'active')->get();
+
+        if ($syncService->shouldSkipDefaultCatalogueFallback($enrollment->course, $enrollment, $defaultSubjects)) {
+            Log::warning('Skipped default subject catalogue fallback for JAMB approval without saved subjects', [
+                'enrollment_id' => $enrollment->id,
+                'payment_id' => $payment?->id,
+                'catalogue_count' => $defaultSubjects->count(),
+            ]);
+            if ($payment) {
+                $meta = $payment->meta ?? [];
+                $meta['needs_subject_selection'] = true;
+                $payment->update(['meta' => $meta]);
+            }
+            return;
+        }
+
+        $syncService->syncEnrollmentSubjects($enrollment, $defaultSubjects->pluck('id')->all(), pruneExtras: false);
     }
 }
 

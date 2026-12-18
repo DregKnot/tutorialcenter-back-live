@@ -4,13 +4,16 @@ namespace App\Http\Controllers;
 
 use App\Models\Course;
 use App\Models\Student;
+use App\Models\Subject;
 use Illuminate\Support\Str;
 use Illuminate\Http\Request;
 use App\Models\CoursesEnrollment;
+use App\Models\SubjectsEnrollment;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use App\Services\AdminNotificationService;
+use App\Services\SubjectEnrollmentSyncService;
 
 class CourseController extends Controller
 {
@@ -262,6 +265,7 @@ class CourseController extends Controller
         try {
             $student = Student::find($request->student_id);
             if (is_null($student->email_verified_at) && is_null($student->tel_verified_at)) {
+                DB::rollBack();
                 return response()->json([
                     'success' => false,
                     'message' => 'Please verify your email or phone number before enrolling.',
@@ -270,10 +274,32 @@ class CourseController extends Controller
 
             $course = Course::where('id', $request->course_id)->where('status', 'active')->first();
             if (!$course) {
+                DB::rollBack();
                 return response()->json([
                     'success' => false,
                     'message' => 'Course is not available for enrollment.',
                 ], 404);
+            }
+
+            $syncService = app(SubjectEnrollmentSyncService::class);
+            $isJamb = $syncService->isJambCourse($course);
+            $rawSubjects = ($request->has('subjects') && is_array($request->subjects)) ? $request->subjects : [];
+            $subjectIds = !empty($rawSubjects) ? $syncService->resolveSubjectIds($rawSubjects) : [];
+
+            if ($isJamb && (count($rawSubjects) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS || count($subjectIds) > SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS)) {
+                DB::rollBack();
+                return response()->json([
+                    'success' => false,
+                    'message' => 'JAMB students can enroll in at most ' . SubjectEnrollmentSyncService::JAMB_MAX_SUBJECTS . ' subjects.',
+                ], 422);
+            }
+
+            if ($isJamb && !$request->boolean('is_renewal') && empty($subjectIds)) {
+                DB::rollBack();
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Please select 1 to 4 subjects for JAMB.',
+                ], 422);
             }
 
             $months = match ($request->billing_cycle) {
@@ -312,6 +338,7 @@ class CourseController extends Controller
                         ], 200);
                     }
 
+                    DB::rollBack();
                     return response()->json([
                         'success' => false,
                         'message' => 'You are already actively enrolled in this course.',
@@ -333,35 +360,13 @@ class CourseController extends Controller
                     'termination_reason' => null,
                 ]);
 
-                $enrolledAnySubjects = false;
-                if ($request->has('subjects') && is_array($request->subjects)) {
-                    foreach ($request->subjects as $subItem) {
-                        $subId = is_array($subItem) ? ($subItem['id'] ?? 0) : (int) $subItem;
-                        if ($subId > 0 && \App\Models\Subject::where('id', $subId)->exists()) {
-                            \App\Models\SubjectsEnrollment::firstOrCreate([
-                                'course_enrollment_id' => $existingEnrollment->id,
-                                'student_id' => $student->id,
-                                'subject_id' => $subId,
-                            ]);
-                            $enrolledAnySubjects = true;
-                        }
-                    }
-                }
-
-                if (!$enrolledAnySubjects && !\App\Models\SubjectsEnrollment::where('course_enrollment_id', $existingEnrollment->id)->exists()) {
-                    $queryCourseId = in_array((int) $course->id, [2, 3, 4], true) ? 4 : $course->id;
-                    $defaultSubjects = \App\Models\Subject::whereHas('courses', function ($cq) use ($queryCourseId) {
-                        $cq->where('courses.id', $queryCourseId);
-                    })->where('status', 'active')->get();
-
-                    foreach ($defaultSubjects as $defSub) {
-                        \App\Models\SubjectsEnrollment::firstOrCreate([
-                            'course_enrollment_id' => $existingEnrollment->id,
-                            'student_id' => $student->id,
-                            'subject_id' => $defSub->id,
-                        ]);
-                    }
-                }
+                $this->syncInitialEnrollmentSubjects(
+                    $existingEnrollment,
+                    $course,
+                    $subjectIds,
+                    $request->boolean('is_renewal'),
+                    $syncService
+                );
                 DB::commit();
                 return response()->json([
                     'success' => true,
@@ -383,35 +388,13 @@ class CourseController extends Controller
                 'status' => 'pending',
             ]);
 
-            $enrolledAnySubjects = false;
-            if ($request->has('subjects') && is_array($request->subjects)) {
-                foreach ($request->subjects as $subItem) {
-                    $subId = is_array($subItem) ? ($subItem['id'] ?? 0) : (int) $subItem;
-                    if ($subId > 0 && \App\Models\Subject::where('id', $subId)->exists()) {
-                        \App\Models\SubjectsEnrollment::firstOrCreate([
-                            'course_enrollment_id' => $enrollment->id,
-                            'student_id' => $student->id,
-                            'subject_id' => $subId,
-                        ]);
-                        $enrolledAnySubjects = true;
-                    }
-                }
-            }
-
-            if (!$enrolledAnySubjects) {
-                $queryCourseId = in_array((int) $course->id, [2, 3, 4], true) ? 4 : $course->id;
-                $defaultSubjects = \App\Models\Subject::whereHas('courses', function ($cq) use ($queryCourseId) {
-                    $cq->where('courses.id', $queryCourseId);
-                })->where('status', 'active')->get();
-
-                foreach ($defaultSubjects as $defSub) {
-                    \App\Models\SubjectsEnrollment::firstOrCreate([
-                        'course_enrollment_id' => $enrollment->id,
-                        'student_id' => $student->id,
-                        'subject_id' => $defSub->id,
-                    ]);
-                }
-            }
+            $this->syncInitialEnrollmentSubjects(
+                $enrollment,
+                $course,
+                $subjectIds,
+                $request->boolean('is_renewal'),
+                $syncService
+            );
             DB::commit();
             return response()->json([
                 'success' => true,
@@ -427,6 +410,41 @@ class CourseController extends Controller
                 'error' => config('app.debug') ? $e->getMessage() : null,
             ], 500);
         }
+    }
+
+    /**
+     * Sync initial enrollment subjects without falling back to all active JAMB subjects.
+     */
+    private function syncInitialEnrollmentSubjects(
+        CoursesEnrollment $enrollment,
+        Course $course,
+        array $subjectIds,
+        bool $isRenewal,
+        SubjectEnrollmentSyncService $syncService
+    ): void {
+        if (!empty($subjectIds)) {
+            $syncService->syncEnrollmentSubjects($enrollment, $subjectIds, pruneExtras: !$isRenewal);
+            return;
+        }
+
+        if (SubjectsEnrollment::where('course_enrollment_id', $enrollment->id)->exists()) {
+            return;
+        }
+
+        $queryCourseId = in_array((int) $course->id, [2, 3, 4], true) ? 4 : $course->id;
+        $defaultSubjects = Subject::whereHas('courses', function ($cq) use ($queryCourseId) {
+            $cq->where('courses.id', $queryCourseId);
+        })->where('status', 'active')->get();
+
+        if ($syncService->shouldSkipDefaultCatalogueFallback($course, $enrollment, $defaultSubjects)) {
+            return;
+        }
+
+        $syncService->syncEnrollmentSubjects(
+            $enrollment,
+            $defaultSubjects->pluck('id')->all(),
+            pruneExtras: false
+        );
     }
 
     /**

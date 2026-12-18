@@ -14,6 +14,7 @@ use App\Http\Controllers\ExamYearController;
 use App\Http\Controllers\FeedbackController;
 use App\Http\Controllers\GuardianController;
 use App\Http\Controllers\GuardianDashboardController;
+use App\Http\Controllers\JambEnrollmentRepairController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\PastQuestionController;
 use App\Http\Controllers\PastQuestionGroupController;
@@ -75,6 +76,7 @@ Route::post('/subject/enrollment', [SubjectController::class, 'subjectEnroll']);
 Route::get('/courses/{courseId}/subjects', [SubjectController::class, 'subjectsByCourse']); // Public: List subjects by course
 Route::get('/courses/{courseId}/subjects/{department}', [SubjectController::class, 'subjectsByCourseAndDepartment']); // Public: List subjects by course and department
 Route::post('payments', [PaymentController::class, 'store']);
+Route::post('payments/paystack/initiate', [PaymentController::class, 'initiatePaystackPayment']);
 Route::post('payments/verify-paystack', [PaymentController::class, 'verifyPaystackPayment']);
 Route::post('payments/bank-transfer', [PaymentController::class, 'initiateBankTransfer']);
 Route::post('payments/guardian-bank-transfer', [PaymentController::class, 'initiateGuardianBankTransfer']);
@@ -545,6 +547,15 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'auth:staff', 'staff.role:ad
     Route::prefix('students')->group(function () {
         Route::post('/complimentary-registration', [StudentController::class, 'createComplimentaryRegistration'])
             ->middleware('staff.role:admin');
+        Route::prefix('/{studentId}/enrollments/{enrollmentId}/jamb-repair')
+            ->where(['studentId' => '[0-9]+', 'enrollmentId' => '[0-9]+'])
+            ->middleware(['staff.role:admin', 'throttle:30,1'])
+            ->group(function () {
+                Route::get('/preview', [JambEnrollmentRepairController::class, 'preview']);
+                Route::post('/apply', [JambEnrollmentRepairController::class, 'apply']);
+                Route::get('/manual-preview', [JambEnrollmentRepairController::class, 'manualPreview']);
+                Route::post('/manual-apply', [JambEnrollmentRepairController::class, 'manualApply']);
+            });
         Route::post('/{id}/change-subject', [StudentController::class, 'changeSubject'])
             ->middleware('staff.role:admin');
         Route::post('/restore/{id}', [StudentController::class, 'restore']); // Restore a soft-deleted student
